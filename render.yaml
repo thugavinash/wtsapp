@@ -1,0 +1,36 @@
+# ============================================================================
+# Render Blueprint — One-Click Free Web Service Deployment
+# ============================================================================
+# Note: Free Web Services have 512 MB RAM and spin down after 15 mins idle.
+# All WhatsApp sessions persist in Supabase Postgres (encrypted with AES-256).
+# For 24/7 zero-sleep incoming webhooks later, run the same Dockerfile on a VPS.
+
+services:
+  - type: web
+    name: pingbox-whatsapp-gateway
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: STORAGE_MODE
+        value: supabase
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: PARTNER_TOKEN
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_MEDIA_BUCKET
+        value: pingbox-media
+      - key: RATE_LIMIT_RPS
+        value: "50"

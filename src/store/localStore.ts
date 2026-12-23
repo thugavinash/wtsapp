@@ -1,0 +1,752 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { config } from '../config.js';
+import { DEFAULT_INSTANCE_SETTINGS } from '../types.js';
+import type {
+  IncomingNotification,
+  InstanceSettings,
+  InstanceState,
+  MessageStatus,
+  OutgoingQueueJob,
+  QueueJobStatus,
+  QueueJobType,
+  WaCallRecord,
+  WaContactRecord,
+  WaInstanceRecord,
+  WaMessageRecord,
+  WaStateHistoryRecord,
+  WaStatusStatRecord,
+  WebhookDeliveryRecord,
+  WebhookDeliveryStatus,
+} from '../types.js';
+import type { DataStore, MediaUploadResult } from './types.js';
+
+interface LocalDbShape {
+  seq: {
+    instance: number;
+    message: number;
+    queue: number;
+    notification: number;
+    webhook: number;
+    call: number;
+    stateHistory: number;
+  };
+  instances: WaInstanceRecord[];
+  authKeys: Record<string, string>; // `${instanceId}::${keyId}` -> ciphertext
+  messages: WaMessageRecord[];
+  contacts: Record<string, WaContactRecord>; // `${instanceId}::${chatId}`
+  calls: WaCallRecord[];
+  stateHistory: WaStateHistoryRecord[];
+  statusStats: Record<string, WaStatusStatRecord>; // `${instanceId}::${messageId}::${viewerChatId}`
+  outgoingQueue: OutgoingQueueJob[];
+  notifications: IncomingNotification[];
+  webhookDeliveries: WebhookDeliveryRecord[];
+  mediaMeta: Record<string, string>; // key -> mimeType
+}
+
+const emptyDb = (): LocalDbShape => ({
+  seq: { instance: 1101, message: 1, queue: 1, notification: 1, webhook: 1, call: 1, stateHistory: 1 },
+  instances: [],
+  authKeys: {},
+  messages: [],
+  contacts: {},
+  calls: [],
+  stateHistory: [],
+  statusStats: {},
+  outgoingQueue: [],
+  notifications: [],
+  webhookDeliveries: [],
+  mediaMeta: {},
+});
+
+export class LocalStore implements DataStore {
+  readonly mode = 'local' as const;
+  private dir: string;
+  private dbPath: string;
+  private mediaDir: string;
+  private db: LocalDbShape = emptyDb();
+  private persistTimer: NodeJS.Timeout | null = null;
+  private writing = false;
+  private dirty = false;
+
+  constructor(dataDir?: string) {
+    this.dir = path.resolve(dataDir || config.localDataDir);
+    this.dbPath = path.join(this.dir, 'pingbox-db.json');
+    this.mediaDir = path.join(this.dir, 'media');
+  }
+
+  async init(): Promise<void> {
+    await fs.mkdir(this.mediaDir, { recursive: true });
+    try {
+      const raw = await fs.readFile(this.dbPath, 'utf8');
+      this.db = { ...emptyDb(), ...(JSON.parse(raw) as Partial<LocalDbShape>) };
+    } catch {
+      this.db = emptyDb();
+      await this.flush();
+    }
+  }
+
+  private scheduleSave(): void {
+    this.dirty = true;
+    if (this.persistTimer || config.isTest) {
+      if (config.isTest) {
+        void this.flush();
+      }
+      return;
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.flush();
+    }, 150);
+  }
+
+  private async flush(): Promise<void> {
+    if (this.writing) return;
+    this.writing = true;
+    try {
+      while (this.dirty) {
+        this.dirty = false;
+        await fs.mkdir(this.dir, { recursive: true });
+        const tmp = `${this.dbPath}.tmp`;
+        await fs.writeFile(tmp, JSON.stringify(this.db, null, 2), 'utf8');
+        await fs.rename(tmp, this.dbPath);
+      }
+    } catch {
+      // ignore transient rename race in tests
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  // ---- Instances ----
+  async listInstances(includeDeleted = false): Promise<WaInstanceRecord[]> {
+    return this.db.instances
+      .filter((i) => includeDeleted || !i.deleted)
+      .map((i) => ({ ...i, settings: { ...i.settings } }))
+      .sort((a, b) => a.id - b.id);
+  }
+
+  async getInstance(id: number): Promise<WaInstanceRecord | null> {
+    const found = this.db.instances.find((i) => i.id === id && !i.deleted);
+    return found ? { ...found, settings: { ...found.settings } } : null;
+  }
+
+  async createInstance(input: {
+    name: string;
+    apiToken: string;
+    settings?: Partial<InstanceSettings>;
+  }): Promise<WaInstanceRecord> {
+    const now = new Date().toISOString();
+    const record: WaInstanceRecord = {
+      id: this.db.seq.instance++,
+      name: input.name,
+      apiToken: input.apiToken,
+      phoneNumber: null,
+      wid: null,
+      state: 'notAuthorized',
+      settings: { ...DEFAULT_INSTANCE_SETTINGS, ...(input.settings || {}) },
+      deleted: false,
+      lastConnectedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.instances.push(record);
+    this.scheduleSave();
+    return { ...record, settings: { ...record.settings } };
+  }
+
+  async updateInstanceState(
+    id: number,
+    patch: { state: InstanceState; phoneNumber?: string | null; wid?: string | null; lastConnectedAt?: string | null }
+  ): Promise<WaInstanceRecord | null> {
+    const found = this.db.instances.find((i) => i.id === id && !i.deleted);
+    if (!found) return null;
+    found.state = patch.state;
+    if (patch.phoneNumber !== undefined) found.phoneNumber = patch.phoneNumber;
+    if (patch.wid !== undefined) found.wid = patch.wid;
+    if (patch.lastConnectedAt !== undefined) found.lastConnectedAt = patch.lastConnectedAt;
+    found.updatedAt = new Date().toISOString();
+    this.scheduleSave();
+    return { ...found, settings: { ...found.settings } };
+  }
+
+  async updateInstanceSettings(id: number, settings: InstanceSettings): Promise<WaInstanceRecord | null> {
+    const found = this.db.instances.find((i) => i.id === id && !i.deleted);
+    if (!found) return null;
+    found.settings = { ...settings };
+    found.updatedAt = new Date().toISOString();
+    this.scheduleSave();
+    return { ...found, settings: { ...found.settings } };
+  }
+
+  async softDeleteInstance(id: number): Promise<boolean> {
+    const found = this.db.instances.find((i) => i.id === id && !i.deleted);
+    if (!found) return false;
+    found.deleted = true;
+    found.state = 'notAuthorized';
+    found.updatedAt = new Date().toISOString();
+    await this.clearAuthKeys(id);
+    this.scheduleSave();
+    return true;
+  }
+
+  // ---- Auth Keys ----
+  async getAuthKey(instanceId: number, keyId: string): Promise<string | null> {
+    return this.db.authKeys[`${instanceId}::${keyId}`] ?? null;
+  }
+
+  async setAuthKeys(instanceId: number, entries: Record<string, string | null>): Promise<void> {
+    for (const [k, v] of Object.entries(entries)) {
+      const ck = `${instanceId}::${k}`;
+      if (v === null) delete this.db.authKeys[ck];
+      else this.db.authKeys[ck] = v;
+    }
+    this.scheduleSave();
+  }
+
+  async clearAuthKeys(instanceId: number): Promise<void> {
+    const prefix = `${instanceId}::`;
+    for (const k of Object.keys(this.db.authKeys)) {
+      if (k.startsWith(prefix)) delete this.db.authKeys[k];
+    }
+    this.scheduleSave();
+  }
+
+  // ---- Messages ----
+  async upsertMessage(msg: Omit<WaMessageRecord, 'id' | 'createdAt'>): Promise<WaMessageRecord> {
+    const existing = this.db.messages.find(
+      (m) => m.instanceId === msg.instanceId && m.messageId === msg.messageId
+    );
+    if (existing) {
+      Object.assign(existing, msg);
+      this.scheduleSave();
+      return { ...existing };
+    }
+    const created: WaMessageRecord = {
+      ...msg,
+      id: this.db.seq.message++,
+      createdAt: new Date().toISOString(),
+    };
+    this.db.messages.push(created);
+    if (this.db.messages.length > 5000) {
+      this.db.messages = this.db.messages.slice(-4000);
+    }
+    this.scheduleSave();
+    return { ...created };
+  }
+
+  async updateMessageStatus(
+    instanceId: number,
+    messageId: string,
+    status: MessageStatus,
+    textContent?: string
+  ): Promise<void> {
+    const found = this.db.messages.find(
+      (m) => m.instanceId === instanceId && m.messageId === messageId
+    );
+    if (!found) return;
+    found.status = status;
+    if (textContent !== undefined) found.textContent = textContent;
+    this.scheduleSave();
+  }
+
+  async getMessage(instanceId: number, messageId: string): Promise<WaMessageRecord | null> {
+    const found = this.db.messages.find(
+      (m) => m.instanceId === instanceId && m.messageId === messageId
+    );
+    return found ? { ...found } : null;
+  }
+
+  async getChatHistory(instanceId: number, chatId: string, count = 50): Promise<WaMessageRecord[]> {
+    return this.db.messages
+      .filter((m) => m.instanceId === instanceId && m.chatId === chatId)
+      .sort((a, b) => b.timestampSec - a.timestampSec)
+      .slice(0, Math.min(200, Math.max(1, count)))
+      .map((m) => ({ ...m }));
+  }
+
+  async listRecentMessages(
+    instanceId: number,
+    direction?: 'incoming' | 'outgoing',
+    minutes?: number,
+    limit = 100
+  ): Promise<WaMessageRecord[]> {
+    const cutoff = minutes ? Date.now() - minutes * 60_000 : 0;
+    return this.db.messages
+      .filter((m) => {
+        if (m.instanceId !== instanceId) return false;
+        if (direction && m.direction !== direction) return false;
+        if (cutoff && Date.parse(m.createdAt) < cutoff) return false;
+        return true;
+      })
+      .sort((a, b) => b.timestampSec - a.timestampSec)
+      .slice(0, limit)
+      .map((m) => ({ ...m }));
+  }
+
+  async listChatSummaries(instanceId: number, limit = 50) {
+    const map = new Map<
+      string,
+      {
+        chatId: string;
+        name: string;
+        isGroup: boolean;
+        lastMessage: string;
+        lastDirection: 'incoming' | 'outgoing';
+        lastTimestampSec: number;
+        messageCount: number;
+      }
+    >();
+    for (const m of this.db.messages) {
+      if (m.instanceId !== instanceId || m.chatId === 'status@broadcast') continue;
+      const contact = this.db.contacts[`${instanceId}::${m.chatId}`];
+      const existing = map.get(m.chatId);
+      const label = contact?.name || m.senderName || m.chatId.split('@')[0];
+      const preview = m.textContent || `[${m.messageType}]`;
+      if (!existing) {
+        map.set(m.chatId, {
+          chatId: m.chatId,
+          name: label,
+          isGroup: m.chatId.endsWith('@g.us'),
+          lastMessage: preview,
+          lastDirection: m.direction,
+          lastTimestampSec: m.timestampSec,
+          messageCount: 1,
+        });
+      } else {
+        existing.messageCount++;
+        if (m.timestampSec >= existing.lastTimestampSec) {
+          existing.lastTimestampSec = m.timestampSec;
+          existing.lastMessage = preview;
+          existing.lastDirection = m.direction;
+        }
+      }
+    }
+    // Include synced chats/contacts even before their first message arrives
+    const prefix = `${instanceId}::`;
+    for (const [k, c] of Object.entries(this.db.contacts)) {
+      if (!k.startsWith(prefix) || c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
+      map.set(c.chatId, {
+        chatId: c.chatId,
+        name: c.name || c.chatId.split('@')[0],
+        isGroup: c.isGroup,
+        lastMessage: 'No recent messages synced yet',
+        lastDirection: 'incoming',
+        lastTimestampSec: Math.floor(Date.parse(c.updatedAt || new Date().toISOString()) / 1000) || 0,
+        messageCount: 0,
+      });
+    }
+    return [...map.values()]
+      .sort((a, b) => b.lastTimestampSec - a.lastTimestampSec)
+      .slice(0, limit);
+  }
+
+  // ---- Contacts ----
+  async upsertContacts(contacts: WaContactRecord[]): Promise<void> {
+    for (const c of contacts) {
+      const key = `${c.instanceId}::${c.chatId}`;
+      const prev = this.db.contacts[key];
+      this.db.contacts[key] = {
+        ...prev,
+        ...c,
+        name: c.name || prev?.name || null,
+        lid: c.lid || prev?.lid || null,
+      };
+    }
+    this.scheduleSave();
+  }
+
+  async listContacts(instanceId: number): Promise<WaContactRecord[]> {
+    const prefix = `${instanceId}::`;
+    return Object.entries(this.db.contacts)
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([, v]) => ({ ...v }));
+  }
+
+  async getContact(instanceId: number, chatId: string): Promise<WaContactRecord | null> {
+    return this.db.contacts[`${instanceId}::${chatId}`] ?? null;
+  }
+
+  // ---- Calls Journal ----
+  async upsertCall(call: Omit<WaCallRecord, 'id' | 'createdAt'>): Promise<WaCallRecord> {
+    if (!this.db.calls) this.db.calls = [];
+    const existing = this.db.calls.find(
+      (c) => c.instanceId === call.instanceId && c.callId === call.callId
+    );
+    if (existing) {
+      Object.assign(existing, call);
+      this.scheduleSave();
+      return { ...existing };
+    }
+    const created: WaCallRecord = {
+      ...call,
+      id: (this.db.seq.call = (this.db.seq.call || 1) + 1) - 1,
+      createdAt: new Date().toISOString(),
+    };
+    this.db.calls.push(created);
+    if (this.db.calls.length > 2000) this.db.calls = this.db.calls.slice(-1500);
+    this.scheduleSave();
+    return { ...created };
+  }
+
+  async listCalls(
+    instanceId: number,
+    direction?: 'incoming' | 'outgoing',
+    minutes?: number,
+    limit = 100
+  ): Promise<WaCallRecord[]> {
+    const cutoff = minutes ? Date.now() - minutes * 60_000 : 0;
+    return (this.db.calls || [])
+      .filter((c) => {
+        if (c.instanceId !== instanceId) return false;
+        if (direction && c.direction !== direction) return false;
+        if (cutoff && Date.parse(c.createdAt) < cutoff) return false;
+        return true;
+      })
+      .sort((a, b) => b.timestampSec - a.timestampSec)
+      .slice(0, limit)
+      .map((c) => ({ ...c }));
+  }
+
+  // ---- State History ----
+  async recordStateChange(instanceId: number, state: InstanceState, reason?: string | null): Promise<void> {
+    if (!this.db.stateHistory) this.db.stateHistory = [];
+    this.db.stateHistory.push({
+      id: (this.db.seq.stateHistory = (this.db.seq.stateHistory || 1) + 1) - 1,
+      instanceId,
+      state,
+      reason: reason ?? null,
+      createdAt: new Date().toISOString(),
+    });
+    if (this.db.stateHistory.length > 2000) this.db.stateHistory = this.db.stateHistory.slice(-1500);
+    this.scheduleSave();
+  }
+
+  async listStateHistory(instanceId: number, limit = 100): Promise<WaStateHistoryRecord[]> {
+    return (this.db.stateHistory || [])
+      .filter((s) => s.instanceId === instanceId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, limit)
+      .map((s) => ({ ...s }));
+  }
+
+  // ---- Statuses (Stories) ----
+  async listStatuses(
+    instanceId: number,
+    direction: 'incoming' | 'outgoing',
+    minutes?: number,
+    limit = 100
+  ): Promise<WaMessageRecord[]> {
+    const cutoff = minutes ? Date.now() - minutes * 60_000 : 0;
+    return this.db.messages
+      .filter((m) => {
+        if (m.instanceId !== instanceId) return false;
+        if (m.chatId !== 'status@broadcast') return false;
+        if (m.direction !== direction) return false;
+        if (cutoff && Date.parse(m.createdAt) < cutoff) return false;
+        return true;
+      })
+      .sort((a, b) => b.timestampSec - a.timestampSec)
+      .slice(0, limit)
+      .map((m) => ({ ...m }));
+  }
+
+  async upsertStatusStat(stat: WaStatusStatRecord): Promise<void> {
+    if (!this.db.statusStats) this.db.statusStats = {};
+    this.db.statusStats[`${stat.instanceId}::${stat.messageId}::${stat.viewerChatId}`] = { ...stat };
+    this.scheduleSave();
+  }
+
+  async listStatusStats(instanceId: number, messageId: string): Promise<WaStatusStatRecord[]> {
+    const prefix = `${instanceId}::${messageId}::`;
+    return Object.entries(this.db.statusStats || {})
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([, v]) => ({ ...v }));
+  }
+
+  // ---- Outgoing FIFO Queue ----
+  async enqueueOutgoing(input: {
+    instanceId: number;
+    jobType: QueueJobType;
+    chatId: string;
+    payload: Record<string, unknown>;
+    messageId: string;
+    scheduledAt: string;
+  }): Promise<OutgoingQueueJob> {
+    const now = new Date().toISOString();
+    const job: OutgoingQueueJob = {
+      id: this.db.seq.queue++,
+      instanceId: input.instanceId,
+      jobType: input.jobType,
+      chatId: input.chatId,
+      payload: input.payload,
+      messageId: input.messageId,
+      status: 'pending',
+      attempts: 0,
+      lastError: null,
+      scheduledAt: input.scheduledAt,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.outgoingQueue.push(job);
+    this.scheduleSave();
+    return { ...job };
+  }
+
+  async listPendingQueue(instanceId: number, limit = 100): Promise<OutgoingQueueJob[]> {
+    return this.db.outgoingQueue
+      .filter((j) => j.instanceId === instanceId && j.status === 'pending')
+      .sort((a, b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.id - b.id)
+      .slice(0, limit)
+      .map((j) => ({ ...j }));
+  }
+
+  async listDueQueueJobs(limit = 20): Promise<OutgoingQueueJob[]> {
+    const now = Date.now();
+    return this.db.outgoingQueue
+      .filter((j) => j.status === 'pending' && Date.parse(j.scheduledAt) <= now)
+      .sort((a, b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.id - b.id)
+      .slice(0, limit)
+      .map((j) => ({ ...j }));
+  }
+
+  async getLastScheduledAt(instanceId: number): Promise<Date | null> {
+    let latest = 0;
+    for (const j of this.db.outgoingQueue) {
+      if (j.instanceId === instanceId && (j.status === 'pending' || j.status === 'processing')) {
+        const ts = Date.parse(j.scheduledAt);
+        if (ts > latest) latest = ts;
+      }
+    }
+    return latest > 0 ? new Date(latest) : null;
+  }
+
+  async updateQueueJob(
+    id: number,
+    patch: { status: QueueJobStatus; attempts?: number; lastError?: string | null; scheduledAt?: string }
+  ): Promise<void> {
+    const found = this.db.outgoingQueue.find((j) => j.id === id);
+    if (!found) return;
+    found.status = patch.status;
+    if (patch.attempts !== undefined) found.attempts = patch.attempts;
+    if (patch.lastError !== undefined) found.lastError = patch.lastError;
+    if (patch.scheduledAt !== undefined) found.scheduledAt = patch.scheduledAt;
+    found.updatedAt = new Date().toISOString();
+    this.scheduleSave();
+  }
+
+  async clearOutgoingQueue(instanceId: number): Promise<number> {
+    let count = 0;
+    for (const j of this.db.outgoingQueue) {
+      if (j.instanceId === instanceId && j.status === 'pending') {
+        j.status = 'cancelled';
+        j.updatedAt = new Date().toISOString();
+        count++;
+      }
+    }
+    this.scheduleSave();
+    return count;
+  }
+
+  // ---- Incoming Notifications ----
+  async pushNotification(
+    instanceId: number,
+    webhookType: string,
+    body: Record<string, unknown>
+  ): Promise<IncomingNotification> {
+    const note: IncomingNotification = {
+      receiptId: this.db.seq.notification++,
+      instanceId,
+      webhookType,
+      body,
+      createdAt: new Date().toISOString(),
+    };
+    this.db.notifications.push(note);
+    if (this.db.notifications.length > 5000) {
+      this.db.notifications = this.db.notifications.slice(-4000);
+    }
+    this.scheduleSave();
+    return { ...note };
+  }
+
+  async popNotificationPeek(instanceId: number): Promise<IncomingNotification | null> {
+    const found = this.db.notifications
+      .filter((n) => n.instanceId === instanceId)
+      .sort((a, b) => a.receiptId - b.receiptId)[0];
+    return found ? { ...found } : null;
+  }
+
+  async deleteNotification(instanceId: number, receiptId: number): Promise<boolean> {
+    const idx = this.db.notifications.findIndex(
+      (n) => n.instanceId === instanceId && n.receiptId === receiptId
+    );
+    if (idx === -1) return false;
+    this.db.notifications.splice(idx, 1);
+    this.scheduleSave();
+    return true;
+  }
+
+  async countNotifications(instanceId: number): Promise<number> {
+    return this.db.notifications.filter((n) => n.instanceId === instanceId).length;
+  }
+
+  async clearNotifications(instanceId: number): Promise<number> {
+    const before = this.db.notifications.length;
+    this.db.notifications = this.db.notifications.filter((n) => n.instanceId !== instanceId);
+    this.scheduleSave();
+    return before - this.db.notifications.length;
+  }
+
+  // ---- Webhook Deliveries ----
+  async createWebhookDelivery(input: {
+    instanceId: number;
+    webhookType: string;
+    targetUrl: string;
+    payload: Record<string, unknown>;
+    expiresAt: string;
+  }): Promise<WebhookDeliveryRecord> {
+    const now = new Date().toISOString();
+    const rec: WebhookDeliveryRecord = {
+      id: this.db.seq.webhook++,
+      instanceId: input.instanceId,
+      webhookType: input.webhookType,
+      targetUrl: input.targetUrl,
+      payload: input.payload,
+      status: 'pending',
+      attempts: 0,
+      nextRetryAt: now,
+      expiresAt: input.expiresAt,
+      createdAt: now,
+    };
+    this.db.webhookDeliveries.push(rec);
+    if (this.db.webhookDeliveries.length > 2000) {
+      this.db.webhookDeliveries = this.db.webhookDeliveries.slice(-1500);
+    }
+    this.scheduleSave();
+    return { ...rec };
+  }
+
+  async updateWebhookDelivery(
+    id: number,
+    patch: {
+      status: WebhookDeliveryStatus;
+      responseCode?: number | null;
+      latencyMs?: number | null;
+      attempts?: number;
+      lastError?: string | null;
+      nextRetryAt?: string;
+      deliveredAt?: string | null;
+    }
+  ): Promise<void> {
+    const found = this.db.webhookDeliveries.find((d) => d.id === id);
+    if (!found) return;
+    Object.assign(found, patch);
+    this.scheduleSave();
+  }
+
+  async getWebhookDelivery(id: number): Promise<WebhookDeliveryRecord | null> {
+    const found = this.db.webhookDeliveries.find((d) => d.id === id);
+    return found ? { ...found } : null;
+  }
+
+  async listWebhookDeliveries(instanceId?: number, limit = 100): Promise<WebhookDeliveryRecord[]> {
+    return this.db.webhookDeliveries
+      .filter((d) => (instanceId ? d.instanceId === instanceId : true))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, limit)
+      .map((d) => ({ ...d }));
+  }
+
+  async listDueWebhookRetries(limit = 20): Promise<WebhookDeliveryRecord[]> {
+    const now = Date.now();
+    return this.db.webhookDeliveries
+      .filter((d) => (d.status === 'pending' || d.status === 'retrying') && Date.parse(d.nextRetryAt) <= now)
+      .sort((a, b) => Date.parse(a.nextRetryAt) - Date.parse(b.nextRetryAt))
+      .slice(0, limit)
+      .map((d) => ({ ...d }));
+  }
+
+  // ---- Stats ----
+  async getStats() {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const todayMs = startOfDay.getTime();
+    let outToday = 0;
+    let incToday = 0;
+
+    const days: Array<{ day: string; key: string; out: number; inc: number }> = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      const key = d.toISOString().slice(0, 10);
+      const day = d.toLocaleDateString('en-US', { weekday: 'short' });
+      days.push({ day, key, out: 0, inc: 0 });
+    }
+    const dayMap = new Map(days.map((d) => [d.key, d]));
+
+    for (const m of this.db.messages) {
+      const ts = Date.parse(m.createdAt);
+      if (ts >= todayMs) {
+        if (m.direction === 'outgoing') outToday++;
+        else incToday++;
+      }
+      const bucket = dayMap.get(m.createdAt.slice(0, 10));
+      if (bucket) {
+        if (m.direction === 'outgoing') bucket.out++;
+        else bucket.inc++;
+      }
+    }
+
+    const delivered = this.db.webhookDeliveries.filter((w) => w.status === 'delivered');
+    const totalWh = this.db.webhookDeliveries.length;
+    const avgLatency =
+      delivered.length > 0
+        ? Math.round(delivered.reduce((s, w) => s + (w.latencyMs || 0), 0) / delivered.length)
+        : 0;
+    const successRate = totalWh > 0 ? Math.round((delivered.length / totalWh) * 1000) / 10 : 100;
+    const approxBytes = Buffer.byteLength(JSON.stringify(this.db), 'utf8');
+
+    return {
+      totalMessagesToday: outToday + incToday,
+      outgoingToday: outToday,
+      incomingToday: incToday,
+      webhookSuccessRate: successRate,
+      avgWebhookLatencyMs: avgLatency,
+      pendingQueueCount: this.db.outgoingQueue.filter((j) => j.status === 'pending').length,
+      dbApproxMb: Math.round((approxBytes / (1024 * 1024)) * 100) / 100,
+      traffic7d: days.map(({ day, out, inc }) => ({ day, out, inc })),
+    };
+  }
+
+  // ---- Media ----
+  private safeMediaFile(key: string): string {
+    const clean = key.replace(/[^a-zA-Z0-9._/-]/g, '_').replace(/\.\./g, '_');
+    return path.join(this.mediaDir, clean);
+  }
+
+  async uploadMedia(key: string, buffer: Buffer, mimeType: string): Promise<MediaUploadResult> {
+    const filePath = this.safeMediaFile(key);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, buffer);
+    this.db.mediaMeta[key] = mimeType;
+    this.scheduleSave();
+    return { path: key, mimeType, size: buffer.length };
+  }
+
+  async downloadMedia(key: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    const filePath = this.safeMediaFile(key);
+    try {
+      const buffer = await fs.readFile(filePath);
+      return { buffer, mimeType: this.db.mediaMeta[key] || 'application/octet-stream' };
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteMedia(key: string): Promise<void> {
+    const filePath = this.safeMediaFile(key);
+    await fs.unlink(filePath).catch(() => {});
+    delete this.db.mediaMeta[key];
+    this.scheduleSave();
+  }
+}

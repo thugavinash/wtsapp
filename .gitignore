@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+web/node_modules/
+
+# Build output
+dist/
+web/dist/
+
+# Environment & local runtime data
+.env
+.env.*
+!.env.example
+.data/
+auth_info*/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db

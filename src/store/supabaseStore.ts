@@ -1,0 +1,902 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { config } from '../config.js';
+import { logger } from '../logger.js';
+import { DEFAULT_INSTANCE_SETTINGS } from '../types.js';
+import type {
+  IncomingNotification,
+  InstanceSettings,
+  InstanceState,
+  MessageStatus,
+  OutgoingQueueJob,
+  QueueJobStatus,
+  QueueJobType,
+  WaCallRecord,
+  WaContactRecord,
+  WaInstanceRecord,
+  WaMessageRecord,
+  WaStateHistoryRecord,
+  WaStatusStatRecord,
+  WebhookDeliveryRecord,
+  WebhookDeliveryStatus,
+} from '../types.js';
+import type { DataStore, MediaUploadResult } from './types.js';
+
+function mapInstance(row: Record<string, unknown>): WaInstanceRecord {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    apiToken: String(row.api_token),
+    phoneNumber: (row.phone_number as string | null) ?? null,
+    wid: (row.wid as string | null) ?? null,
+    state: row.state as InstanceState,
+    settings: { ...DEFAULT_INSTANCE_SETTINGS, ...((row.settings as Partial<InstanceSettings>) || {}) },
+    deleted: Boolean(row.deleted),
+    lastConnectedAt: (row.last_connected_at as string | null) ?? null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapMessage(row: Record<string, unknown>): WaMessageRecord {
+  return {
+    id: Number(row.id),
+    instanceId: Number(row.instance_id),
+    messageId: String(row.message_id),
+    chatId: String(row.chat_id),
+    direction: row.direction as 'incoming' | 'outgoing',
+    senderJid: (row.sender_jid as string | null) ?? null,
+    senderName: (row.sender_name as string | null) ?? null,
+    messageType: String(row.message_type),
+    textContent: (row.text_content as string | null) ?? null,
+    mediaUrl: (row.media_url as string | null) ?? null,
+    mediaMime: (row.media_mime as string | null) ?? null,
+    mediaName: (row.media_name as string | null) ?? null,
+    status: row.status as MessageStatus,
+    rawPayload: (row.raw_payload as Record<string, unknown> | null) ?? null,
+    timestampSec: Number(row.timestamp_sec),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapQueue(row: Record<string, unknown>): OutgoingQueueJob {
+  return {
+    id: Number(row.id),
+    instanceId: Number(row.instance_id),
+    jobType: row.job_type as QueueJobType,
+    chatId: String(row.chat_id),
+    payload: (row.payload as Record<string, unknown>) || {},
+    messageId: String(row.message_id),
+    status: row.status as QueueJobStatus,
+    attempts: Number(row.attempts),
+    lastError: (row.last_error as string | null) ?? null,
+    scheduledAt: String(row.scheduled_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapWebhook(row: Record<string, unknown>): WebhookDeliveryRecord {
+  return {
+    id: Number(row.id),
+    instanceId: Number(row.instance_id),
+    webhookType: String(row.webhook_type),
+    targetUrl: String(row.target_url),
+    payload: (row.payload as Record<string, unknown>) || {},
+    status: row.status as WebhookDeliveryStatus,
+    responseCode: row.response_code == null ? null : Number(row.response_code),
+    latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
+    attempts: Number(row.attempts),
+    lastError: (row.last_error as string | null) ?? null,
+    nextRetryAt: String(row.next_retry_at),
+    expiresAt: String(row.expires_at),
+    createdAt: String(row.created_at),
+    deliveredAt: (row.delivered_at as string | null) ?? null,
+  };
+}
+
+export class SupabaseStore implements DataStore {
+  readonly mode = 'supabase' as const;
+  private client: SupabaseClient;
+  private bucket: string;
+
+  constructor() {
+    this.client = createClient(config.supabaseUrl, config.supabaseServiceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    this.bucket = config.supabaseMediaBucket;
+  }
+
+  async init(): Promise<void> {
+    const { error } = await this.client.from('wa_instances').select('id').limit(1);
+    if (error) {
+      throw new Error(
+        `Supabase connection failed (${error.message}). Did you run supabase/schema.sql in Supabase SQL Editor?`
+      );
+    }
+    logger.info({ bucket: this.bucket }, 'Connected to Supabase Postgres & Storage');
+  }
+
+  async listInstances(includeDeleted = false): Promise<WaInstanceRecord[]> {
+    let q = this.client.from('wa_instances').select('*').order('id', { ascending: true });
+    if (!includeDeleted) q = q.eq('deleted', false);
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapInstance);
+  }
+
+  async getInstance(id: number): Promise<WaInstanceRecord | null> {
+    const { data, error } = await this.client
+      .from('wa_instances')
+      .select('*')
+      .eq('id', id)
+      .eq('deleted', false)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? mapInstance(data) : null;
+  }
+
+  async createInstance(input: {
+    name: string;
+    apiToken: string;
+    settings?: Partial<InstanceSettings>;
+  }): Promise<WaInstanceRecord> {
+    const { data, error } = await this.client
+      .from('wa_instances')
+      .insert({
+        name: input.name,
+        api_token: input.apiToken,
+        state: 'notAuthorized',
+        settings: { ...DEFAULT_INSTANCE_SETTINGS, ...(input.settings || {}) },
+      })
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return mapInstance(data);
+  }
+
+  async updateInstanceState(
+    id: number,
+    patch: { state: InstanceState; phoneNumber?: string | null; wid?: string | null; lastConnectedAt?: string | null }
+  ): Promise<WaInstanceRecord | null> {
+    const update: Record<string, unknown> = { state: patch.state };
+    if (patch.phoneNumber !== undefined) update.phone_number = patch.phoneNumber;
+    if (patch.wid !== undefined) update.wid = patch.wid;
+    if (patch.lastConnectedAt !== undefined) update.last_connected_at = patch.lastConnectedAt;
+
+    const { data, error } = await this.client
+      .from('wa_instances')
+      .update(update)
+      .eq('id', id)
+      .eq('deleted', false)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? mapInstance(data) : null;
+  }
+
+  async updateInstanceSettings(id: number, settings: InstanceSettings): Promise<WaInstanceRecord | null> {
+    const { data, error } = await this.client
+      .from('wa_instances')
+      .update({ settings })
+      .eq('id', id)
+      .eq('deleted', false)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? mapInstance(data) : null;
+  }
+
+  async softDeleteInstance(id: number): Promise<boolean> {
+    const { data, error } = await this.client
+      .from('wa_instances')
+      .update({ deleted: true, state: 'notAuthorized' })
+      .eq('id', id)
+      .eq('deleted', false)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (data) await this.clearAuthKeys(id);
+    return Boolean(data);
+  }
+
+  // ---- Auth Keys ----
+  async getAuthKey(instanceId: number, keyId: string): Promise<string | null> {
+    const { data, error } = await this.client
+      .from('wa_auth_keys')
+      .select('cipher_data')
+      .eq('instance_id', instanceId)
+      .eq('key_id', keyId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? String(data.cipher_data) : null;
+  }
+
+  async setAuthKeys(instanceId: number, entries: Record<string, string | null>): Promise<void> {
+    const upserts: Array<{ instance_id: number; key_id: string; cipher_data: string; updated_at: string }> = [];
+    const deletes: string[] = [];
+    const now = new Date().toISOString();
+    for (const [k, v] of Object.entries(entries)) {
+      if (v === null) deletes.push(k);
+      else upserts.push({ instance_id: instanceId, key_id: k, cipher_data: v, updated_at: now });
+    }
+    if (upserts.length > 0) {
+      const { error } = await this.client
+        .from('wa_auth_keys')
+        .upsert(upserts, { onConflict: 'instance_id,key_id' });
+      if (error) throw new Error(error.message);
+    }
+    if (deletes.length > 0) {
+      const { error } = await this.client
+        .from('wa_auth_keys')
+        .delete()
+        .eq('instance_id', instanceId)
+        .in('key_id', deletes);
+      if (error) throw new Error(error.message);
+    }
+  }
+
+  async clearAuthKeys(instanceId: number): Promise<void> {
+    const { error } = await this.client.from('wa_auth_keys').delete().eq('instance_id', instanceId);
+    if (error) throw new Error(error.message);
+  }
+
+  // ---- Messages ----
+  async upsertMessage(msg: Omit<WaMessageRecord, 'id' | 'createdAt'>): Promise<WaMessageRecord> {
+    const { data, error } = await this.client
+      .from('wa_messages')
+      .upsert(
+        {
+          instance_id: msg.instanceId,
+          message_id: msg.messageId,
+          chat_id: msg.chatId,
+          direction: msg.direction,
+          sender_jid: msg.senderJid ?? null,
+          sender_name: msg.senderName ?? null,
+          message_type: msg.messageType,
+          text_content: msg.textContent ?? null,
+          media_url: msg.mediaUrl ?? null,
+          media_mime: msg.mediaMime ?? null,
+          media_name: msg.mediaName ?? null,
+          status: msg.status,
+          raw_payload: msg.rawPayload ?? null,
+          timestamp_sec: msg.timestampSec,
+        },
+        { onConflict: 'instance_id,message_id' }
+      )
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return mapMessage(data);
+  }
+
+  async updateMessageStatus(
+    instanceId: number,
+    messageId: string,
+    status: MessageStatus,
+    textContent?: string
+  ): Promise<void> {
+    const update: Record<string, unknown> = { status };
+    if (textContent !== undefined) update.text_content = textContent;
+    const { error } = await this.client
+      .from('wa_messages')
+      .update(update)
+      .eq('instance_id', instanceId)
+      .eq('message_id', messageId);
+    if (error) throw new Error(error.message);
+  }
+
+  async getMessage(instanceId: number, messageId: string): Promise<WaMessageRecord | null> {
+    const { data, error } = await this.client
+      .from('wa_messages')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .eq('message_id', messageId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? mapMessage(data) : null;
+  }
+
+  async getChatHistory(instanceId: number, chatId: string, count = 50): Promise<WaMessageRecord[]> {
+    const { data, error } = await this.client
+      .from('wa_messages')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .eq('chat_id', chatId)
+      .order('timestamp_sec', { ascending: false })
+      .limit(Math.min(200, Math.max(1, count)));
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapMessage);
+  }
+
+  async listRecentMessages(
+    instanceId: number,
+    direction?: 'incoming' | 'outgoing',
+    minutes?: number,
+    limit = 100
+  ): Promise<WaMessageRecord[]> {
+    let q = this.client
+      .from('wa_messages')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .order('timestamp_sec', { ascending: false })
+      .limit(limit);
+    if (direction) q = q.eq('direction', direction);
+    if (minutes) q = q.gte('created_at', new Date(Date.now() - minutes * 60_000).toISOString());
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapMessage);
+  }
+
+  async listChatSummaries(instanceId: number, limit = 50) {
+    const recent = await this.listRecentMessages(instanceId, undefined, undefined, 400);
+    const contacts = await this.listContacts(instanceId);
+    const contactMap = new Map(contacts.map((c) => [c.chatId, c]));
+    const map = new Map<
+      string,
+      {
+        chatId: string;
+        name: string;
+        isGroup: boolean;
+        lastMessage: string;
+        lastDirection: 'incoming' | 'outgoing';
+        lastTimestampSec: number;
+        messageCount: number;
+      }
+    >();
+    for (const m of recent) {
+      if (m.chatId === 'status@broadcast') continue;
+      const existing = map.get(m.chatId);
+      if (!existing) {
+        map.set(m.chatId, {
+          chatId: m.chatId,
+          name: contactMap.get(m.chatId)?.name || m.senderName || m.chatId.split('@')[0],
+          isGroup: m.chatId.endsWith('@g.us'),
+          lastMessage: m.textContent || `[${m.messageType}]`,
+          lastDirection: m.direction,
+          lastTimestampSec: m.timestampSec,
+          messageCount: 1,
+        });
+      } else {
+        existing.messageCount++;
+      }
+    }
+    for (const c of contacts) {
+      if (c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
+      map.set(c.chatId, {
+        chatId: c.chatId,
+        name: c.name || c.chatId.split('@')[0],
+        isGroup: c.isGroup,
+        lastMessage: 'No recent messages synced yet',
+        lastDirection: 'incoming',
+        lastTimestampSec: Math.floor(Date.parse(c.updatedAt || new Date().toISOString()) / 1000) || 0,
+        messageCount: 0,
+      });
+    }
+    return [...map.values()]
+      .sort((a, b) => b.lastTimestampSec - a.lastTimestampSec)
+      .slice(0, limit);
+  }
+
+  // ---- Contacts ----
+  async upsertContacts(contacts: WaContactRecord[]): Promise<void> {
+    if (contacts.length === 0) return;
+    const instanceId = contacts[0].instanceId;
+    const existing = await this.listContacts(instanceId);
+    const prevMap = new Map(existing.map((e) => [e.chatId, e]));
+    const rows = contacts.map((c) => {
+      const prev = prevMap.get(c.chatId);
+      return {
+        instance_id: c.instanceId,
+        chat_id: c.chatId,
+        name: c.name || prev?.name || null,
+        lid: c.lid || prev?.lid || null,
+        is_group: c.isGroup,
+        updated_at: c.updatedAt,
+      };
+    });
+    const { error } = await this.client.from('wa_contacts').upsert(rows, { onConflict: 'instance_id,chat_id' });
+    if (error) throw new Error(error.message);
+  }
+
+  async listContacts(instanceId: number): Promise<WaContactRecord[]> {
+    const { data, error } = await this.client.from('wa_contacts').select('*').eq('instance_id', instanceId);
+    if (error) throw new Error(error.message);
+    return (data || []).map((r) => ({
+      instanceId: Number(r.instance_id),
+      chatId: String(r.chat_id),
+      name: (r.name as string | null) ?? null,
+      lid: (r.lid as string | null) ?? null,
+      isGroup: Boolean(r.is_group),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async getContact(instanceId: number, chatId: string): Promise<WaContactRecord | null> {
+    const { data, error } = await this.client
+      .from('wa_contacts')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .eq('chat_id', chatId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) return null;
+    return {
+      instanceId: Number(data.instance_id),
+      chatId: String(data.chat_id),
+      name: (data.name as string | null) ?? null,
+      lid: (data.lid as string | null) ?? null,
+      isGroup: Boolean(data.is_group),
+      updatedAt: String(data.updated_at),
+    };
+  }
+
+  // ---- Calls Journal ----
+  async upsertCall(call: Omit<WaCallRecord, 'id' | 'createdAt'>): Promise<WaCallRecord> {
+    const { data, error } = await this.client
+      .from('wa_calls')
+      .upsert(
+        {
+          instance_id: call.instanceId,
+          call_id: call.callId,
+          chat_id: call.chatId,
+          direction: call.direction,
+          status: call.status,
+          is_video: call.isVideo,
+          timestamp_sec: call.timestampSec,
+        },
+        { onConflict: 'instance_id,call_id' }
+      )
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return {
+      id: Number(data.id),
+      instanceId: Number(data.instance_id),
+      callId: String(data.call_id),
+      chatId: String(data.chat_id),
+      direction: data.direction as 'incoming' | 'outgoing',
+      status: String(data.status),
+      isVideo: Boolean(data.is_video),
+      timestampSec: Number(data.timestamp_sec),
+      createdAt: String(data.created_at),
+    };
+  }
+
+  async listCalls(
+    instanceId: number,
+    direction?: 'incoming' | 'outgoing',
+    minutes?: number,
+    limit = 100
+  ): Promise<WaCallRecord[]> {
+    let q = this.client
+      .from('wa_calls')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .order('timestamp_sec', { ascending: false })
+      .limit(limit);
+    if (direction) q = q.eq('direction', direction);
+    if (minutes) q = q.gte('created_at', new Date(Date.now() - minutes * 60_000).toISOString());
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return (data || []).map((r) => ({
+      id: Number(r.id),
+      instanceId: Number(r.instance_id),
+      callId: String(r.call_id),
+      chatId: String(r.chat_id),
+      direction: r.direction as 'incoming' | 'outgoing',
+      status: String(r.status),
+      isVideo: Boolean(r.is_video),
+      timestampSec: Number(r.timestamp_sec),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // ---- State History ----
+  async recordStateChange(instanceId: number, state: InstanceState, reason?: string | null): Promise<void> {
+    const { error } = await this.client.from('wa_state_history').insert({
+      instance_id: instanceId,
+      state,
+      reason: reason ?? null,
+    });
+    if (error) throw new Error(error.message);
+  }
+
+  async listStateHistory(instanceId: number, limit = 100): Promise<WaStateHistoryRecord[]> {
+    const { data, error } = await this.client
+      .from('wa_state_history')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    return (data || []).map((r) => ({
+      id: Number(r.id),
+      instanceId: Number(r.instance_id),
+      state: r.state as InstanceState,
+      reason: (r.reason as string | null) ?? null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // ---- Statuses (Stories) ----
+  async listStatuses(
+    instanceId: number,
+    direction: 'incoming' | 'outgoing',
+    minutes?: number,
+    limit = 100
+  ): Promise<WaMessageRecord[]> {
+    let q = this.client
+      .from('wa_messages')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .eq('chat_id', 'status@broadcast')
+      .eq('direction', direction)
+      .order('timestamp_sec', { ascending: false })
+      .limit(limit);
+    if (minutes) q = q.gte('created_at', new Date(Date.now() - minutes * 60_000).toISOString());
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapMessage);
+  }
+
+  async upsertStatusStat(stat: WaStatusStatRecord): Promise<void> {
+    const { error } = await this.client.from('wa_status_stats').upsert(
+      {
+        instance_id: stat.instanceId,
+        message_id: stat.messageId,
+        viewer_chat_id: stat.viewerChatId,
+        status: stat.status,
+        timestamp_sec: stat.timestampSec,
+      },
+      { onConflict: 'instance_id,message_id,viewer_chat_id' }
+    );
+    if (error) throw new Error(error.message);
+  }
+
+  async listStatusStats(instanceId: number, messageId: string): Promise<WaStatusStatRecord[]> {
+    const { data, error } = await this.client
+      .from('wa_status_stats')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .eq('message_id', messageId);
+    if (error) throw new Error(error.message);
+    return (data || []).map((r) => ({
+      instanceId: Number(r.instance_id),
+      messageId: String(r.message_id),
+      viewerChatId: String(r.viewer_chat_id),
+      status: r.status as 'delivered' | 'read',
+      timestampSec: Number(r.timestamp_sec),
+    }));
+  }
+
+  // ---- Outgoing Queue ----
+  async enqueueOutgoing(input: {
+    instanceId: number;
+    jobType: QueueJobType;
+    chatId: string;
+    payload: Record<string, unknown>;
+    messageId: string;
+    scheduledAt: string;
+  }): Promise<OutgoingQueueJob> {
+    const { data, error } = await this.client
+      .from('wa_outgoing_queue')
+      .insert({
+        instance_id: input.instanceId,
+        job_type: input.jobType,
+        chat_id: input.chatId,
+        payload: input.payload,
+        message_id: input.messageId,
+        scheduled_at: input.scheduledAt,
+      })
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return mapQueue(data);
+  }
+
+  async listPendingQueue(instanceId: number, limit = 100): Promise<OutgoingQueueJob[]> {
+    const { data, error } = await this.client
+      .from('wa_outgoing_queue')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .eq('status', 'pending')
+      .order('scheduled_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapQueue);
+  }
+
+  async listDueQueueJobs(limit = 20): Promise<OutgoingQueueJob[]> {
+    const { data, error } = await this.client
+      .from('wa_outgoing_queue')
+      .select('*')
+      .eq('status', 'pending')
+      .lte('scheduled_at', new Date().toISOString())
+      .order('scheduled_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapQueue);
+  }
+
+  async getLastScheduledAt(instanceId: number): Promise<Date | null> {
+    const { data, error } = await this.client
+      .from('wa_outgoing_queue')
+      .select('scheduled_at')
+      .eq('instance_id', instanceId)
+      .in('status', ['pending', 'processing'])
+      .order('scheduled_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data?.scheduled_at ? new Date(String(data.scheduled_at)) : null;
+  }
+
+  async updateQueueJob(
+    id: number,
+    patch: { status: QueueJobStatus; attempts?: number; lastError?: string | null; scheduledAt?: string }
+  ): Promise<void> {
+    const update: Record<string, unknown> = { status: patch.status };
+    if (patch.attempts !== undefined) update.attempts = patch.attempts;
+    if (patch.lastError !== undefined) update.last_error = patch.lastError;
+    if (patch.scheduledAt !== undefined) update.scheduled_at = patch.scheduledAt;
+    const { error } = await this.client.from('wa_outgoing_queue').update(update).eq('id', id);
+    if (error) throw new Error(error.message);
+  }
+
+  async clearOutgoingQueue(instanceId: number): Promise<number> {
+    const { data, error } = await this.client
+      .from('wa_outgoing_queue')
+      .update({ status: 'cancelled' })
+      .eq('instance_id', instanceId)
+      .eq('status', 'pending')
+      .select('id');
+    if (error) throw new Error(error.message);
+    return (data || []).length;
+  }
+
+  // ---- Notifications ----
+  async pushNotification(
+    instanceId: number,
+    webhookType: string,
+    body: Record<string, unknown>
+  ): Promise<IncomingNotification> {
+    const { data, error } = await this.client
+      .from('wa_notifications')
+      .insert({ instance_id: instanceId, webhook_type: webhookType, body })
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return {
+      receiptId: Number(data.receipt_id),
+      instanceId: Number(data.instance_id),
+      webhookType: String(data.webhook_type),
+      body: (data.body as Record<string, unknown>) || {},
+      createdAt: String(data.created_at),
+    };
+  }
+
+  async popNotificationPeek(instanceId: number): Promise<IncomingNotification | null> {
+    const { data, error } = await this.client
+      .from('wa_notifications')
+      .select('*')
+      .eq('instance_id', instanceId)
+      .order('receipt_id', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) return null;
+    return {
+      receiptId: Number(data.receipt_id),
+      instanceId: Number(data.instance_id),
+      webhookType: String(data.webhook_type),
+      body: (data.body as Record<string, unknown>) || {},
+      createdAt: String(data.created_at),
+    };
+  }
+
+  async deleteNotification(instanceId: number, receiptId: number): Promise<boolean> {
+    const { data, error } = await this.client
+      .from('wa_notifications')
+      .delete()
+      .eq('instance_id', instanceId)
+      .eq('receipt_id', receiptId)
+      .select('receipt_id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return Boolean(data);
+  }
+
+  async countNotifications(instanceId: number): Promise<number> {
+    const { count, error } = await this.client
+      .from('wa_notifications')
+      .select('receipt_id', { count: 'exact', head: true })
+      .eq('instance_id', instanceId);
+    if (error) throw new Error(error.message);
+    return count || 0;
+  }
+
+  async clearNotifications(instanceId: number): Promise<number> {
+    const { data, error } = await this.client
+      .from('wa_notifications')
+      .delete()
+      .eq('instance_id', instanceId)
+      .select('receipt_id');
+    if (error) throw new Error(error.message);
+    return (data || []).length;
+  }
+
+  // ---- Webhook Deliveries ----
+  async createWebhookDelivery(input: {
+    instanceId: number;
+    webhookType: string;
+    targetUrl: string;
+    payload: Record<string, unknown>;
+    expiresAt: string;
+  }): Promise<WebhookDeliveryRecord> {
+    const { data, error } = await this.client
+      .from('wa_webhook_deliveries')
+      .insert({
+        instance_id: input.instanceId,
+        webhook_type: input.webhookType,
+        target_url: input.targetUrl,
+        payload: input.payload,
+        expires_at: input.expiresAt,
+      })
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return mapWebhook(data);
+  }
+
+  async updateWebhookDelivery(
+    id: number,
+    patch: {
+      status: WebhookDeliveryStatus;
+      responseCode?: number | null;
+      latencyMs?: number | null;
+      attempts?: number;
+      lastError?: string | null;
+      nextRetryAt?: string;
+      deliveredAt?: string | null;
+    }
+  ): Promise<void> {
+    const update: Record<string, unknown> = { status: patch.status };
+    if (patch.responseCode !== undefined) update.response_code = patch.responseCode;
+    if (patch.latencyMs !== undefined) update.latency_ms = patch.latencyMs;
+    if (patch.attempts !== undefined) update.attempts = patch.attempts;
+    if (patch.lastError !== undefined) update.last_error = patch.lastError;
+    if (patch.nextRetryAt !== undefined) update.next_retry_at = patch.nextRetryAt;
+    if (patch.deliveredAt !== undefined) update.delivered_at = patch.deliveredAt;
+    const { error } = await this.client.from('wa_webhook_deliveries').update(update).eq('id', id);
+    if (error) throw new Error(error.message);
+  }
+
+  async getWebhookDelivery(id: number): Promise<WebhookDeliveryRecord | null> {
+    const { data, error } = await this.client
+      .from('wa_webhook_deliveries')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? mapWebhook(data) : null;
+  }
+
+  async listWebhookDeliveries(instanceId?: number, limit = 100): Promise<WebhookDeliveryRecord[]> {
+    let q = this.client
+      .from('wa_webhook_deliveries')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (instanceId) q = q.eq('instance_id', instanceId);
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapWebhook);
+  }
+
+  async listDueWebhookRetries(limit = 20): Promise<WebhookDeliveryRecord[]> {
+    const { data, error } = await this.client
+      .from('wa_webhook_deliveries')
+      .select('*')
+      .in('status', ['pending', 'retrying'])
+      .lte('next_retry_at', new Date().toISOString())
+      .order('next_retry_at', { ascending: true })
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    return (data || []).map(mapWebhook);
+  }
+
+  // ---- Stats ----
+  async getStats() {
+    const sevenDaysAgo = new Date(Date.now() - 6 * 86_400_000);
+    sevenDaysAgo.setUTCHours(0, 0, 0, 0);
+    const startOfToday = new Date();
+    startOfToday.setUTCHours(0, 0, 0, 0);
+
+    const [{ data: msgs }, { data: whs }, { count: pendingCount }, { count: totalMsgs }] = await Promise.all([
+      this.client
+        .from('wa_messages')
+        .select('direction, created_at')
+        .gte('created_at', sevenDaysAgo.toISOString())
+        .limit(5000),
+      this.client
+        .from('wa_webhook_deliveries')
+        .select('status, latency_ms')
+        .gte('created_at', sevenDaysAgo.toISOString())
+        .limit(2000),
+      this.client
+        .from('wa_outgoing_queue')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'pending'),
+      this.client.from('wa_messages').select('id', { count: 'exact', head: true }),
+    ]);
+
+    const days: Array<{ day: string; key: string; out: number; inc: number }> = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      days.push({
+        day: d.toLocaleDateString('en-US', { weekday: 'short' }),
+        key: d.toISOString().slice(0, 10),
+        out: 0,
+        inc: 0,
+      });
+    }
+    const dayMap = new Map(days.map((d) => [d.key, d]));
+    let outToday = 0;
+    let incToday = 0;
+    for (const m of msgs || []) {
+      const created = String(m.created_at);
+      if (Date.parse(created) >= startOfToday.getTime()) {
+        if (m.direction === 'outgoing') outToday++;
+        else incToday++;
+      }
+      const b = dayMap.get(created.slice(0, 10));
+      if (b) {
+        if (m.direction === 'outgoing') b.out++;
+        else b.inc++;
+      }
+    }
+
+    const delivered = (whs || []).filter((w) => w.status === 'delivered');
+    const totalWh = (whs || []).length;
+    const avgLatency =
+      delivered.length > 0
+        ? Math.round(delivered.reduce((s, w) => s + Number(w.latency_ms || 0), 0) / delivered.length)
+        : 0;
+    const successRate = totalWh > 0 ? Math.round((delivered.length / totalWh) * 1000) / 10 : 100;
+    const dbApproxMb = Math.round(((totalMsgs || 0) * 0.002 + 2.5) * 100) / 100;
+
+    return {
+      totalMessagesToday: outToday + incToday,
+      outgoingToday: outToday,
+      incomingToday: incToday,
+      webhookSuccessRate: successRate,
+      avgWebhookLatencyMs: avgLatency,
+      pendingQueueCount: pendingCount || 0,
+      dbApproxMb,
+      traffic7d: days.map(({ day, out, inc }) => ({ day, out, inc })),
+    };
+  }
+
+  // ---- Media Storage ----
+  async uploadMedia(key: string, buffer: Buffer, mimeType: string): Promise<MediaUploadResult> {
+    const { error } = await this.client.storage
+      .from(this.bucket)
+      .upload(key, buffer, { contentType: mimeType, upsert: true });
+    if (error) throw new Error(`Storage upload failed: ${error.message}`);
+    return { path: key, mimeType, size: buffer.length };
+  }
+
+  async downloadMedia(key: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    const { data, error } = await this.client.storage.from(this.bucket).download(key);
+    if (error || !data) return null;
+    const arr = await data.arrayBuffer();
+    return { buffer: Buffer.from(arr), mimeType: data.type || 'application/octet-stream' };
+  }
+
+  async deleteMedia(key: string): Promise<void> {
+    await this.client.storage.from(this.bucket).remove([key]).catch(() => {});
+  }
+}

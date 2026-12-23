@@ -1,0 +1,493 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+
+process.env.NODE_ENV = 'test';
+process.env.STORAGE_MODE = 'local';
+process.env.ADMIN_API_KEY = 'test-admin-secret-12345';
+process.env.PARTNER_TOKEN = 'test-partner-secret-12345';
+process.env.ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+process.env.RATE_LIMIT_RPS = '100';
+
+const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pingbox-test-'));
+process.env.LOCAL_DATA_DIR = tmpDir;
+
+const { createApp } = await import('../src/app.js');
+const { BaileysManager } = await import('../src/baileys/manager.js');
+const { decryptString, encryptString } = await import('../src/crypto.js');
+const { OutgoingQueueService } = await import('../src/services/queue.js');
+const { RateLimiter } = await import('../src/services/rateLimit.js');
+const { WebhookService } = await import('../src/services/webhooks.js');
+const { LocalStore } = await import('../src/store/localStore.js');
+const { assertSafeHttpUrl, chatIdToJid, evaluateAutomationFilter, jidToChatId, mergeSettings } = await import('../src/utils.js');
+const { DEFAULT_INSTANCE_SETTINGS } = await import('../src/types.js');
+
+describe('Core utilities & security', () => {
+  it('encrypts and decrypts AES-256-GCM auth payloads cleanly', () => {
+    const secret = JSON.stringify({ creds: { me: { id: '919876543210@s.whatsapp.net' } } });
+    const enc = encryptString(secret);
+    assert.notEqual(enc, secret);
+    assert.equal(enc.split(':').length, 3);
+    assert.equal(decryptString(enc), secret);
+  });
+
+  it('normalizes Green-API chatId and Baileys JIDs accurately', () => {
+    assert.equal(chatIdToJid('919876543210@c.us'), '919876543210@s.whatsapp.net');
+    assert.equal(chatIdToJid('120363043968066561@g.us'), '120363043968066561@g.us');
+    assert.equal(jidToChatId('919876543210:12@s.whatsapp.net'), '919876543210@c.us');
+    assert.equal(jidToChatId('120363043968066561@g.us'), '120363043968066561@g.us');
+  });
+
+  it('clamps delaySendMessagesMilliseconds >= 500ms', () => {
+    const updated = mergeSettings(DEFAULT_INSTANCE_SETTINGS, { delaySendMessagesMilliseconds: 100 });
+    assert.equal(updated.delaySendMessagesMilliseconds, 500);
+  });
+
+  it('blocks internal SSRF hosts when allowLocal is false', () => {
+    assert.throws(() => assertSafeHttpUrl('http://127.0.0.1:8080/hook', false));
+    assert.throws(() => assertSafeHttpUrl('http://169.254.169.254/latest/meta-data', false));
+    assert.doesNotThrow(() => assertSafeHttpUrl('https://n8n.example.com/webhook/wa', false));
+  });
+
+  it('enforces per-instance rate limit', () => {
+    const rl = new RateLimiter(2);
+    assert.equal(rl.consume('a').allowed, true);
+    assert.equal(rl.consume('a').allowed, true);
+    assert.equal(rl.consume('a').allowed, false);
+    assert.equal(rl.consume('b').allowed, true);
+  });
+
+  it('evaluates automationMode, ignoreGroups & pausedChats accurately', () => {
+    const base = { ...DEFAULT_INSTANCE_SETTINGS };
+    // ignoreGroups
+    const noGrp = mergeSettings(base, { ignoreGroups: 'yes' });
+    assert.equal(evaluateAutomationFilter(noGrp, '120363000111@g.us', 'incomingMessageReceived').allowed, false);
+    assert.equal(evaluateAutomationFilter(noGrp, '919876543210@c.us', 'incomingMessageReceived').allowed, true);
+    // allowlist
+    const allow = mergeSettings(base, { automationMode: 'allowlist', automationAllowlist: ['919876543210'] });
+    assert.equal(evaluateAutomationFilter(allow, '919876543210@c.us', 'incomingMessageReceived').allowed, true);
+    assert.equal(evaluateAutomationFilter(allow, '919000000000@c.us', 'incomingMessageReceived').allowed, false);
+    // blocklist
+    const block = mergeSettings(base, { automationMode: 'blocklist', automationBlocklist: ['919000000000@c.us'] });
+    assert.equal(evaluateAutomationFilter(block, '919000000000@c.us', 'incomingMessageReceived').allowed, false);
+    assert.equal(evaluateAutomationFilter(block, '919876543210@c.us', 'incomingMessageReceived').allowed, true);
+    // pausedChats always wins even in allowlist
+    const paused = mergeSettings(allow, { pausedChats: ['919876543210@c.us'] });
+    assert.equal(evaluateAutomationFilter(paused, '919876543210@c.us', 'incomingMessageReceived').reason, 'chat_paused');
+    // system state events are never filtered
+    assert.equal(evaluateAutomationFilter(paused, undefined, 'stateInstanceChanged').allowed, true);
+  });
+});
+
+describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
+  let server: http.Server;
+  let baseUrl = '';
+  let store: InstanceType<typeof LocalStore>;
+  let webhooks: InstanceType<typeof WebhookService>;
+  let instId = 0;
+  let instToken = '';
+
+  before(async () => {
+    store = new LocalStore(tmpDir);
+    await store.init();
+    webhooks = new WebhookService(store);
+    const baileys = new BaileysManager(store, webhooks);
+    const queue = new OutgoingQueueService(store, baileys, webhooks);
+    const app = createApp({ store, baileys, webhooks, queue });
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('returns healthy status from /health', async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { status: string; storageMode: string };
+    assert.equal(json.status, 'ok');
+    assert.equal(json.storageMode, 'local');
+  });
+
+  it('rejects unauthenticated /api/overview calls', async () => {
+    const res = await fetch(`${baseUrl}/api/overview`);
+    assert.equal(res.status, 401);
+  });
+
+  it('creates an instance via Partner API and rejects invalid token', async () => {
+    const bad = await fetch(`${baseUrl}/partner/createInstance/wrong`, { method: 'POST' });
+    assert.equal(bad.status, 401);
+
+    const ok = await fetch(`${baseUrl}/partner/createInstance/test-partner-secret-12345`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Test Bot', delaySendMessagesMilliseconds: 2500 }),
+    });
+    assert.equal(ok.status, 200);
+    const data = (await ok.json()) as { idInstance: number; apiTokenInstance: string; typeInstance: string };
+    assert.ok(data.idInstance >= 1101);
+    assert.equal(data.typeInstance, 'whatsapp');
+    instId = data.idInstance;
+    instToken = data.apiTokenInstance;
+  });
+
+  it('handles Green-API getStateInstance, setSettings, sendMessage, queue & polling', async () => {
+    const stRes = await fetch(`${baseUrl}/waInstance${instId}/getStateInstance/${instToken}`);
+    assert.equal(stRes.status, 200);
+    assert.deepEqual(await stRes.json(), { stateInstance: 'notAuthorized' });
+
+    const setRes = await fetch(`${baseUrl}/waInstance${instId}/setSettings/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ delaySendMessagesMilliseconds: 3500, incomingWebhook: 'yes' }),
+    });
+    assert.deepEqual(await setRes.json(), { saveSettings: true });
+
+    const sendRes = await fetch(`${baseUrl}/waInstance${instId}/sendMessage/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us', message: 'Hello n8n!' }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sent = (await sendRes.json()) as { idMessage: string };
+    assert.match(sent.idMessage, /^3EB0/);
+
+    const qCount = await fetch(`${baseUrl}/waInstance${instId}/getMessagesCount/${instToken}`);
+    assert.deepEqual(await qCount.json(), { messagesCount: 1 });
+
+    // Journal contains queued message
+    const histRes = await fetch(`${baseUrl}/waInstance${instId}/getChatHistory/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us', count: 10 }),
+    });
+    const hist = (await histRes.json()) as Array<{ textMessage: string; statusMessage: string }>;
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].textMessage, 'Hello n8n!');
+    assert.equal(hist[0].statusMessage, 'queued');
+
+    // Clear queue
+    const clrRes = await fetch(`${baseUrl}/waInstance${instId}/clearMessagesQueue/${instToken}`);
+    assert.deepEqual(await clrRes.json(), { isCleared: true, clearedCount: 1 });
+
+    // Push + poll + delete notification
+    const inst = await store.getInstance(instId);
+    assert.ok(inst);
+    await webhooks.dispatch(inst, 'incomingMessageReceived', { idMessage: 'IN1' });
+
+    const pollRes = await fetch(`${baseUrl}/waInstance${instId}/receiveNotification/${instToken}`);
+    const note = (await pollRes.json()) as { receiptId: number; body: { typeWebhook: string } };
+    assert.equal(note.body.typeWebhook, 'incomingMessageReceived');
+
+    const delRes = await fetch(
+      `${baseUrl}/waInstance${instId}/deleteNotification/${instToken}/${note.receiptId}`,
+      { method: 'DELETE' }
+    );
+    assert.deepEqual(await delRes.json(), { result: true });
+
+    const emptyRes = await fetch(`${baseUrl}/waInstance${instId}/receiveNotification/${instToken}`);
+    assert.equal(await emptyRes.json(), null);
+  });
+
+  it('serves authenticated /api/overview with instance & stats', async () => {
+    const res = await fetch(`${baseUrl}/api/overview`, {
+      headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
+    });
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { instances: unknown[]; storageMode: string };
+    assert.equal(data.storageMode, 'local');
+    assert.equal(data.instances.length, 1);
+  });
+
+  it('rejects wrong instance token with 401', async () => {
+    const res = await fetch(`${baseUrl}/waInstance${instId}/getStateInstance/bad_token`);
+    assert.equal(res.status, 401);
+  });
+
+  it('supports uploadFile, media fetch, path traversal guard, downloadFile & self-URL sendFileByUrl', async () => {
+    const upRes = await fetch(`${baseUrl}/waInstance${instId}/uploadFile/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'hello.txt',
+        mimeType: 'text/plain',
+        base64: Buffer.from('PINGBOX MEDIA OK').toString('base64'),
+      }),
+    });
+    assert.equal(upRes.status, 200);
+    const { urlFile } = (await upRes.json()) as { urlFile: string };
+    assert.match(urlFile, new RegExp(`/waInstance${instId}/media/`));
+
+    // Fetch uploaded file bytes via local server using path portion
+    const parsedUrl = new URL(urlFile);
+    const mediaRes = await fetch(`${baseUrl}${parsedUrl.pathname}`);
+    assert.equal(mediaRes.status, 200);
+    assert.equal(await mediaRes.text(), 'PINGBOX MEDIA OK');
+
+    // Path traversal / cross-instance access must be blocked
+    const badPath = await fetch(`${baseUrl}/waInstance${instId}/media/${instToken}/9999/secret.txt`);
+    assert.equal(badPath.status, 403);
+
+    // sendFileByUrl accepts our own uploadFile URL without SSRF self-blocking
+    const sfRes = await fetch(`${baseUrl}/waInstance${instId}/sendFileByUrl/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us', urlFile, fileName: 'hello.txt' }),
+    });
+    assert.equal(sfRes.status, 200);
+    const sfData = (await sfRes.json()) as { idMessage: string };
+    assert.match(sfData.idMessage, /^3EB0/);
+
+    // downloadFile resolves stored incoming media message
+    await store.upsertMessage({
+      instanceId: instId,
+      messageId: 'MEDIA_IN_1',
+      chatId: '919876543210@c.us',
+      direction: 'incoming',
+      messageType: 'imageMessage',
+      textContent: 'sample',
+      mediaUrl: `${instId}/uploads/test.txt`,
+      mediaMime: 'text/plain',
+      status: 'received',
+      timestampSec: Math.floor(Date.now() / 1000),
+    });
+    const dlRes = await fetch(`${baseUrl}/waInstance${instId}/downloadFile/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us', idMessage: 'MEDIA_IN_1' }),
+    });
+    assert.equal(dlRes.status, 200);
+    const dlData = (await dlRes.json()) as { downloadUrl: string };
+    assert.match(dlData.downloadUrl, /media\//);
+  });
+
+  it('tracks state history, calls journal, status stats & returns 501 for legacy buttons', async () => {
+    await store.recordStateChange(instId, 'authorized', 'test_connect');
+    const stHist = await fetch(`${baseUrl}/waInstance${instId}/getStateInstanceHistory/${instToken}`);
+    assert.equal(stHist.status, 200);
+    const stRows = (await stHist.json()) as Array<{ state: string }>;
+    assert.equal(stRows[0].state, 'authorized');
+
+    await store.upsertCall({
+      instanceId: instId,
+      callId: 'CALL_1',
+      chatId: '919876543210@c.us',
+      direction: 'incoming',
+      status: 'offer',
+      isVideo: false,
+      timestampSec: Math.floor(Date.now() / 1000),
+    });
+    const callsRes = await fetch(`${baseUrl}/waInstance${instId}/lastIncomingCalls/${instToken}`);
+    assert.equal(callsRes.status, 200);
+    const calls = (await callsRes.json()) as Array<{ callId: string }>;
+    assert.equal(calls[0].callId, 'CALL_1');
+
+    await store.upsertMessage({
+      instanceId: instId,
+      messageId: 'ST_1',
+      chatId: 'status@broadcast',
+      direction: 'outgoing',
+      messageType: 'textMessage',
+      textContent: 'Story!',
+      status: 'sent',
+      timestampSec: Math.floor(Date.now() / 1000),
+    });
+    await store.upsertStatusStat({
+      instanceId: instId,
+      messageId: 'ST_1',
+      viewerChatId: '919876543210@c.us',
+      status: 'read',
+      timestampSec: Math.floor(Date.now() / 1000),
+    });
+    const stStat = await fetch(`${baseUrl}/waInstance${instId}/getStatusStatistic/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idMessage: 'ST_1' }),
+    });
+    assert.equal(stStat.status, 200);
+    const statJson = (await stStat.json()) as { totalRead: number; totalDelivered: number };
+    assert.equal(statJson.totalRead, 1);
+    assert.equal(statJson.totalDelivered, 1);
+
+    const outStatuses = await fetch(`${baseUrl}/waInstance${instId}/getOutgoingStatuses/${instToken}`);
+    assert.equal(((await outStatuses.json()) as unknown[]).length, 1);
+
+    const btnRes = await fetch(`${baseUrl}/waInstance${instId}/sendInteractiveButtons/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(btnRes.status, 501);
+  });
+
+  it('validates new profile, group, presence & reaction endpoints', async () => {
+    const r1 = await fetch(`${baseUrl}/waInstance${instId}/setPresence/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us', presence: 'invalid' }),
+    });
+    assert.equal(r1.status, 400);
+
+    const r2 = await fetch(`${baseUrl}/waInstance${instId}/sendReaction/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us' }),
+    });
+    assert.equal(r2.status, 400);
+
+    const r3 = await fetch(`${baseUrl}/waInstance${instId}/setProfilePicture/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(r3.status, 400);
+
+    const r4 = await fetch(`${baseUrl}/waInstance${instId}/updateGroupSettings/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(r4.status, 400);
+  });
+
+  it('shows synced WhatsApp contacts/chats in Inbox and excludes status@broadcast', async () => {
+    await store.upsertContacts([
+      {
+        instanceId: instId,
+        chatId: '919000111222@c.us',
+        name: 'Synced Friend',
+        isGroup: false,
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        instanceId: instId,
+        chatId: '1203630999888@g.us',
+        name: 'Synced Group',
+        isGroup: true,
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    const chatsRes = await fetch(`${baseUrl}/api/instances/${instId}/chats`, {
+      headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
+    });
+    assert.equal(chatsRes.status, 200);
+    const chats = (await chatsRes.json()) as Array<{ chatId: string; name: string }>;
+    assert.ok(chats.some((c) => c.chatId === '919000111222@c.us' && c.name === 'Synced Friend'));
+    assert.ok(chats.some((c) => c.chatId === '1203630999888@g.us' && c.name === 'Synced Group'));
+    assert.ok(!chats.some((c) => c.chatId === 'status@broadcast'));
+
+    // Subsequent null-name contact update must NOT erase existing name
+    await store.upsertContacts([
+      {
+        instanceId: instId,
+        chatId: '919000111222@c.us',
+        name: null,
+        isGroup: false,
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    const cAfter = await store.getContact(instId, '919000111222@c.us');
+    assert.equal(cAfter?.name, 'Synced Friend');
+  });
+
+  it('returns URL-encoded chat messages and cleans queue/notifications on instance delete', async () => {
+    const msgsRes = await fetch(
+      `${baseUrl}/api/instances/${instId}/chats/${encodeURIComponent('919876543210@c.us')}/messages`,
+      { headers: { 'X-Admin-Key': 'test-admin-secret-12345' } }
+    );
+    assert.equal(msgsRes.status, 200);
+    const msgs = (await msgsRes.json()) as Array<{ chatId: string }>;
+    assert.ok(msgs.length >= 1);
+
+    // Enqueue a job & notification then delete the instance — both must be cleared
+    await fetch(`${baseUrl}/waInstance${instId}/sendMessage/${instToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: '919876543210@c.us', message: 'Before delete' }),
+    });
+    const inst = await store.getInstance(instId);
+    assert.ok(inst);
+    await webhooks.dispatch(inst, 'incomingMessageReceived', { idMessage: 'DEL_TEST' });
+
+    const delRes = await fetch(`${baseUrl}/api/instances/${instId}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
+    });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { deleted: true });
+    assert.equal((await store.listPendingQueue(instId)).length, 0);
+    assert.equal(await store.countNotifications(instId), 0);
+  });
+
+  it('applies exponential retry backoff when a queued send fails', async () => {
+    const created = await store.createInstance({ name: 'Retry Test', apiToken: 'pb_retry_tok' });
+    const job = await store.enqueueOutgoing({
+      instanceId: created.id,
+      jobType: 'sendMessage',
+      chatId: '919876543210@c.us',
+      payload: { chatId: '919876543210@c.us', message: 'Will fail disconnected' },
+      messageId: '3EB0RETRYTEST01',
+      scheduledAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const beforeMs = Date.now();
+    // LocalStore + unconnected BaileysManager throws inside drain()
+    const webhooksLocal = new WebhookService(store);
+    const baileysLocal = new BaileysManager(store, webhooksLocal);
+    const queueLocal = new OutgoingQueueService(store, baileysLocal, webhooksLocal);
+    await queueLocal.drain();
+
+    const pending = await store.listPendingQueue(created.id);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].id, job.id);
+    assert.equal(pending[0].attempts, 1);
+    assert.ok(Date.parse(pending[0].scheduledAt) >= beforeMs + 4000);
+  });
+
+  it('toggles per-chat pause/resume via admin API and skips paused webhooks', async () => {
+    const created = await store.createInstance({ name: 'Filter Bot', apiToken: 'pb_flt_tok' });
+    const pauseRes = await fetch(
+      `${baseUrl}/api/instances/${created.id}/chats/${encodeURIComponent('919111222333@c.us')}/automation`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+        body: JSON.stringify({ action: 'pause' }),
+      }
+    );
+    assert.equal(pauseRes.status, 200);
+    const afterPause = (await pauseRes.json()) as { settings: { pausedChats: string[] } };
+    assert.deepEqual(afterPause.settings.pausedChats, ['919111222333@c.us']);
+
+    // Dispatch incoming message from paused chat -> must NOT enter polling queue
+    const instPaused = await store.getInstance(created.id);
+    assert.ok(instPaused);
+    await webhooks.dispatch(instPaused, 'incomingMessageReceived', {
+      senderData: { chatId: '919111222333@c.us' },
+      idMessage: 'SKIP_ME',
+    });
+    assert.equal(await store.countNotifications(created.id), 0);
+
+    // Resume chat -> incoming message MUST enter polling queue
+    await fetch(
+      `${baseUrl}/api/instances/${created.id}/chats/${encodeURIComponent('919111222333@c.us')}/automation`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+        body: JSON.stringify({ action: 'resume' }),
+      }
+    );
+    const instResumed = await store.getInstance(created.id);
+    assert.ok(instResumed);
+    await webhooks.dispatch(instResumed, 'incomingMessageReceived', {
+      senderData: { chatId: '919111222333@c.us' },
+      idMessage: 'ALLOW_ME',
+    });
+    assert.equal(await store.countNotifications(created.id), 1);
+  });
+});

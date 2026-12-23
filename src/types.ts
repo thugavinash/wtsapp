@@ -1,0 +1,196 @@
+export type InstanceState =
+  | 'starting'
+  | 'notAuthorized'
+  | 'authorized'
+  | 'suspended'
+  | 'blocked';
+
+export type YesNo = 'yes' | 'no';
+export type AutomationMode = 'all' | 'allowlist' | 'blocklist';
+
+export interface InstanceSettings {
+  webhookUrl: string;
+  webhookUrlToken: string;
+  delaySendMessagesMilliseconds: number;
+  markIncomingMessagesReaded: YesNo;
+  incomingWebhook: YesNo;
+  outgoingWebhook: YesNo;
+  outgoingMessageWebhook: YesNo;
+  outgoingAPIMessageWebhook: YesNo;
+  stateWebhook: YesNo;
+  editedMessageWebhook: YesNo;
+  deletedMessageWebhook: YesNo;
+  incomingCallWebhook: YesNo;
+  automationMode: AutomationMode;
+  ignoreGroups: YesNo;
+  automationAllowlist: string[];
+  automationBlocklist: string[];
+  pausedChats: string[];
+}
+
+export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
+  webhookUrl: '',
+  webhookUrlToken: '',
+  delaySendMessagesMilliseconds: 3000,
+  markIncomingMessagesReaded: 'no',
+  incomingWebhook: 'yes',
+  outgoingWebhook: 'yes',
+  outgoingMessageWebhook: 'yes',
+  outgoingAPIMessageWebhook: 'no',
+  stateWebhook: 'yes',
+  editedMessageWebhook: 'yes',
+  deletedMessageWebhook: 'no',
+  incomingCallWebhook: 'no',
+  automationMode: 'all',
+  ignoreGroups: 'no',
+  automationAllowlist: [],
+  automationBlocklist: [],
+  pausedChats: [],
+};
+
+export interface WaInstanceRecord {
+  id: number;
+  name: string;
+  apiToken: string;
+  phoneNumber: string | null;
+  wid: string | null;
+  state: InstanceState;
+  settings: InstanceSettings;
+  deleted: boolean;
+  lastConnectedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MessageDirection = 'incoming' | 'outgoing';
+export type MessageStatus =
+  | 'queued'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'received'
+  | 'edited'
+  | 'deleted';
+
+export interface WaMessageRecord {
+  id?: number;
+  instanceId: number;
+  messageId: string;
+  chatId: string;
+  direction: MessageDirection;
+  senderJid?: string | null;
+  senderName?: string | null;
+  messageType: string;
+  textContent?: string | null;
+  mediaUrl?: string | null;
+  mediaMime?: string | null;
+  mediaName?: string | null;
+  status: MessageStatus;
+  rawPayload?: Record<string, unknown> | null;
+  timestampSec: number;
+  createdAt: string;
+}
+
+export interface WaContactRecord {
+  instanceId: number;
+  chatId: string;
+  name?: string | null;
+  lid?: string | null;
+  isGroup: boolean;
+  updatedAt: string;
+}
+
+export interface WaCallRecord {
+  id?: number;
+  instanceId: number;
+  callId: string;
+  chatId: string;
+  direction: 'incoming' | 'outgoing';
+  status: string;
+  isVideo: boolean;
+  timestampSec: number;
+  createdAt: string;
+}
+
+export interface WaStateHistoryRecord {
+  id?: number;
+  instanceId: number;
+  state: InstanceState;
+  reason?: string | null;
+  createdAt: string;
+}
+
+export interface WaStatusStatRecord {
+  instanceId: number;
+  messageId: string;
+  viewerChatId: string;
+  status: 'delivered' | 'read';
+  timestampSec: number;
+}
+
+export type QueueJobType =
+  | 'sendMessage'
+  | 'sendFileByUrl'
+  | 'sendFileByUpload'
+  | 'sendLocation'
+  | 'sendContact'
+  | 'sendPoll'
+  | 'forwardMessages'
+  | 'sendTextStatus'
+  | 'sendMediaStatus';
+
+export type QueueJobStatus = 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled';
+
+export interface OutgoingQueueJob {
+  id: number;
+  instanceId: number;
+  jobType: QueueJobType;
+  chatId: string;
+  payload: Record<string, unknown>;
+  messageId: string;
+  status: QueueJobStatus;
+  attempts: number;
+  lastError?: string | null;
+  scheduledAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IncomingNotification {
+  receiptId: number;
+  instanceId: number;
+  webhookType: string;
+  body: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type WebhookDeliveryStatus = 'pending' | 'delivered' | 'retrying' | 'failed';
+
+export interface WebhookDeliveryRecord {
+  id: number;
+  instanceId: number;
+  webhookType: string;
+  targetUrl: string;
+  payload: Record<string, unknown>;
+  status: WebhookDeliveryStatus;
+  responseCode?: number | null;
+  latencyMs?: number | null;
+  attempts: number;
+  lastError?: string | null;
+  nextRetryAt: string;
+  expiresAt: string;
+  createdAt: string;
+  deliveredAt?: string | null;
+}
+
+export interface LiveEvent {
+  id: string;
+  type: 'signal' | 'state' | 'webhook' | 'queue' | 'message';
+  instanceId?: number;
+  tag: 'IN' | 'OUT' | 'WH' | 'SYS' | 'QUEUE';
+  summary: string;
+  meta?: string;
+  timestamp: string;
+  payload?: Record<string, unknown>;
+}
