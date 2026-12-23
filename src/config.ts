@@ -7,6 +7,7 @@ const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
   PUBLIC_BASE_URL: z.string().default(''),
+  RENDER_EXTERNAL_URL: z.string().default(''),
   ADMIN_API_KEY: z.string().default(''),
   PARTNER_TOKEN: z.string().default(''),
   ENCRYPTION_KEY: z.string().default(''),
@@ -47,7 +48,10 @@ export const config = {
   isProd: raw.NODE_ENV === 'production',
   isTest: raw.NODE_ENV === 'test',
   port: raw.PORT,
-  publicBaseUrl: raw.PUBLIC_BASE_URL.replace(/\/+$/, '') || `http://localhost:${raw.PORT}`,
+  publicBaseUrl:
+    raw.PUBLIC_BASE_URL.replace(/\/+$/, '') ||
+    raw.RENDER_EXTERNAL_URL.replace(/\/+$/, '') ||
+    `http://localhost:${raw.PORT}`,
   adminApiKey: raw.ADMIN_API_KEY.trim(),
   partnerToken: raw.PARTNER_TOKEN.trim(),
   encryptionKeyHex: raw.ENCRYPTION_KEY.trim(),
