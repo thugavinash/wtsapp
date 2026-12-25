@@ -1,8 +1,10 @@
 import { Boom } from '@hapi/boom';
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   type AnyMessageContent,
   type WAMessage,
@@ -14,7 +16,7 @@ import { logger } from '../logger.js';
 import type { WebhookService } from '../services/webhooks.js';
 import type { DataStore } from '../store/types.js';
 import type { InstanceState, OutgoingQueueJob, WaInstanceRecord } from '../types.js';
-import { assertSafeHttpUrl, chatIdToJid, guessMimeType, jidToChatId, nowSec } from '../utils.js';
+import { assertSafeHttpUrlResolved, chatIdToJid, guessMimeType, jidToChatId, mergeSettings, nowSec } from '../utils.js';
 import { useEncryptedDbAuthState } from './authState.js';
 
 interface ManagedSession {
@@ -22,9 +24,11 @@ interface ManagedSession {
   qrRaw: string | null;
   qrDataUrl: string | null;
   qrUpdatedAt: number | null;
+  lastError: string | null;
   reconnectTimer: NodeJS.Timeout | null;
   reconnectAttempts: number;
   closingIntentionally: boolean;
+  wsReady: boolean;
   qrListeners: Set<(payload: { type: string; message: string }) => void>;
 }
 
@@ -201,6 +205,7 @@ export class BaileysManager {
   private sessions = new Map<number, ManagedSession>();
   private startingInFlight = new Map<number, Promise<void>>();
   private cachedWaVersion: [number, number, number] | null = null;
+  private cachedWaVersionAt = 0;
   private sentByApiIds = new Map<string, number>();
 
   constructor(store: DataStore, webhooks: WebhookService) {
@@ -216,9 +221,11 @@ export class BaileysManager {
         qrRaw: null,
         qrDataUrl: null,
         qrUpdatedAt: null,
+        lastError: null,
         reconnectTimer: null,
         reconnectAttempts: 0,
         closingIntentionally: false,
+        wsReady: false,
         qrListeners: new Set(),
       };
       this.sessions.set(instanceId, s);
@@ -249,20 +256,43 @@ export class BaileysManager {
     };
   }
 
-  getQrSnapshot(instanceId: number): { qrDataUrl: string | null; qrRaw: string | null; updatedAt: number | null } {
+  getQrSnapshot(instanceId: number): {
+    qrDataUrl: string | null;
+    qrRaw: string | null;
+    updatedAt: number | null;
+    expiresAt: number | null;
+    lastError: string | null;
+    connecting: boolean;
+  } {
     const s = this.sessions.get(instanceId);
     return {
       qrDataUrl: s?.qrDataUrl ?? null,
       qrRaw: s?.qrRaw ?? null,
       updatedAt: s?.qrUpdatedAt ?? null,
+      expiresAt: s?.qrUpdatedAt ? s.qrUpdatedAt + 45_000 : null,
+      lastError: s?.lastError ?? null,
+      connecting: Boolean(s?.sock || this.startingInFlight.has(instanceId)),
     };
   }
 
   async resolveWaVersion(): Promise<[number, number, number] | undefined> {
-    if (this.cachedWaVersion) return this.cachedWaVersion;
+    if (this.cachedWaVersion && Date.now() - this.cachedWaVersionAt < 6 * 3600_000) {
+      return this.cachedWaVersion;
+    }
+    try {
+      const { version, isLatest } = await fetchLatestWaWebVersion();
+      if (isLatest && Array.isArray(version)) {
+        this.cachedWaVersion = version;
+        this.cachedWaVersionAt = Date.now();
+        return version;
+      }
+    } catch {
+      // fall through to Baileys default fetch
+    }
     try {
       const { version } = await fetchLatestBaileysVersion();
       this.cachedWaVersion = version;
+      this.cachedWaVersionAt = Date.now();
       return version;
     } catch {
       return undefined;
@@ -355,12 +385,14 @@ export class BaileysManager {
     if (session.sock) {
       try {
         session.sock.ev.removeAllListeners('connection.update');
+        session.sock.ev.removeAllListeners('creds.update');
         session.sock.end(undefined);
       } catch {
         // ignore
       }
       session.sock = null;
     }
+    session.wsReady = false;
 
     await this.setState(instanceId, 'starting', { reason: 'socket_init' });
 
@@ -376,15 +408,20 @@ export class BaileysManager {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, sockLogger),
       },
-      browser: ['PINGBOX', 'Chrome', '1.0.0'],
+      browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       syncFullHistory: false,
       shouldSyncHistoryMessage: () => true,
+      connectTimeoutMs: 30_000,
+      qrTimeout: 45_000,
     });
 
     session.sock = sock;
 
-    sock.ev.on('creds.update', () => {
+    sock.ev.on('creds.update', (update) => {
+      if (update && typeof update === 'object') {
+        Object.assign(state.creds, update);
+      }
       void saveCreds().catch((err) => logger.error({ instanceId, err }, 'Failed saving creds'));
     });
 
@@ -393,10 +430,16 @@ export class BaileysManager {
 
       if (qr) {
         try {
-          const dataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
+          const dataUrl = await QRCode.toDataURL(qr, {
+            width: 480,
+            margin: 4,
+            errorCorrectionLevel: 'M',
+          });
+          session.wsReady = true;
           session.qrRaw = qr;
           session.qrDataUrl = dataUrl;
           session.qrUpdatedAt = Date.now();
+          session.lastError = null;
           await this.setState(instanceId, 'notAuthorized', { reason: 'qr_generated' });
           this.notifyQrListeners(instanceId, { type: 'qrCode', message: dataUrl });
         } catch (err) {
@@ -405,9 +448,11 @@ export class BaileysManager {
       }
 
       if (connection === 'open') {
+        session.wsReady = true;
         session.qrRaw = null;
         session.qrDataUrl = null;
         session.qrUpdatedAt = null;
+        session.lastError = null;
         session.reconnectAttempts = 0;
         const userJid = sock.user?.id || '';
         const wid = jidToChatId(userJid);
@@ -423,27 +468,66 @@ export class BaileysManager {
 
       if (connection === 'close') {
         session.sock = null;
+        session.wsReady = false;
+        // Clear stale QR so users never scan an expired code from a closed socket
+        session.qrRaw = null;
+        session.qrDataUrl = null;
+        session.qrUpdatedAt = null;
         if (session.closingIntentionally) return;
-        const code = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
+
+        const errObj = lastDisconnect?.error as (Boom & { message?: string }) | undefined;
+        const code = errObj?.output?.statusCode;
+        const errMsg = errObj?.message || 'Connection closed';
         const isLoggedOut = code === DisconnectReason.loggedOut;
         const isForbidden = code === DisconnectReason.forbidden;
+        const isRestartRequired = code === DisconnectReason.restartRequired;
+        const isBadSession = code === DisconnectReason.badSession;
 
         if (isLoggedOut) {
-          session.qrRaw = null;
-          session.qrDataUrl = null;
+          session.lastError = 'Logged out from WhatsApp — scan a fresh QR code.';
           await this.store.clearAuthKeys(instanceId);
-          await this.setState(instanceId, 'notAuthorized', { phoneNumber: null, wid: null, reason: 'logged_out' });
+          const updated = await this.setState(instanceId, 'notAuthorized', { phoneNumber: null, wid: null, reason: 'logged_out' });
+          if (updated) void this.webhooks.sendDisconnectAlert(updated, 'notAuthorized', 'logged_out');
           this.notifyQrListeners(instanceId, { type: 'loggedOut', message: 'loggedOut' });
           return;
         }
         if (isForbidden) {
-          await this.setState(instanceId, 'blocked', { reason: 'forbidden_ban' });
+          session.lastError = 'WhatsApp rejected this session (403 forbidden).';
+          const updated = await this.setState(instanceId, 'blocked', { reason: 'forbidden_ban' });
+          if (updated) void this.webhooks.sendDisconnectAlert(updated, 'blocked', 'forbidden_403');
+          return;
+        }
+
+        if (isRestartRequired) {
+          // Expected immediately after QR scan / pairing code finish — reconnect immediately!
+          session.reconnectAttempts = 0;
+          session.lastError = null;
+          logger.info({ instanceId, code }, 'WhatsApp requested restart after pairing — reconnecting immediately');
+          session.reconnectTimer = setTimeout(() => {
+            void this.startInstance(instanceId, true).catch((err) =>
+              logger.error({ instanceId, err }, 'Post-pair restart failed')
+            );
+          }, 250);
+          return;
+        }
+
+        if (isBadSession && !state.creds.account) {
+          session.lastError = 'Previous pairing attempt failed (500) — generating a fresh QR code.';
+          await this.store.clearAuthKeys(instanceId);
+          session.reconnectAttempts = 0;
+          logger.warn({ instanceId, code, errMsg }, 'Bad unpaired session — cleared creds and restarting');
+          session.reconnectTimer = setTimeout(() => {
+            void this.startInstance(instanceId, true).catch((err) =>
+              logger.error({ instanceId, err }, 'Fresh session restart failed')
+            );
+          }, 800);
           return;
         }
 
         session.reconnectAttempts += 1;
+        session.lastError = code ? `Disconnected (${code}: ${errMsg}) — reconnecting...` : `${errMsg} — reconnecting...`;
         const waitMs = Math.min(30_000, 1500 * Math.pow(1.6, Math.min(session.reconnectAttempts, 6)));
-        logger.warn({ instanceId, code, waitMs }, 'WhatsApp socket closed — scheduling reconnect');
+        logger.warn({ instanceId, code, errMsg, waitMs }, 'WhatsApp socket closed — scheduling reconnect');
         session.reconnectTimer = setTimeout(() => {
           void this.startInstance(instanceId).catch((err) =>
             logger.error({ instanceId, err }, 'Reconnect attempt failed')
@@ -700,6 +784,30 @@ export class BaileysManager {
           messageData.quotedMessage = info.quotedMessage;
         }
 
+        // Auto-pause AI for this chat when the owner replies manually from their phone
+        if (
+          fromMe &&
+          !isApiEcho &&
+          type === 'notify' &&
+          current.settings.autoPauseOnManualReply === 'yes' &&
+          chatId !== 'status@broadcast'
+        ) {
+          const mins = current.settings.autoPauseDurationMinutes || 30;
+          const until = Date.now() + mins * 60_000;
+          const next = mergeSettings(current.settings, {
+            pausedUntil: { ...(current.settings.pausedUntil || {}), [chatId]: until },
+          });
+          await this.store.updateInstanceSettings(instanceId, next).catch(() => {});
+          current.settings = next;
+          this.webhooks.emitLive({
+            type: 'state',
+            instanceId,
+            tag: 'SYS',
+            summary: `Auto-paused AI for ${mins}m (manual reply)`,
+            meta: chatId,
+          });
+        }
+
         const webhookType = fromMe
           ? isApiEcho
             ? 'outgoingAPIMessageReceived'
@@ -788,20 +896,35 @@ export class BaileysManager {
   }
 
   async requestPairingCode(instanceId: number, phoneNumber: string): Promise<string> {
-    const sock = this.sessions.get(instanceId)?.sock;
-    if (!sock) {
-      await this.startInstance(instanceId);
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-    const active = this.sessions.get(instanceId)?.sock;
-    if (!active) throw new Error('Socket not ready yet — retry in a few seconds');
     const cleanPhone = phoneNumber.replace(/\D/g, '');
     if (!cleanPhone) throw new Error('Valid phoneNumber is required');
+
+    const session = this.getOrCreateSession(instanceId);
+    if (!session.sock) {
+      await this.startInstance(instanceId);
+    }
+    // Wait until WhatsApp handshake completes and QR/ws is actually ready (up to 12s)
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      if (session.sock && session.wsReady) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const active = session.sock;
+    if (!active) throw new Error('Socket not ready yet — retry in a few seconds');
     return await active.requestPairingCode(cleanPhone);
   }
 
-  async rebootInstance(instanceId: number): Promise<void> {
+  async rebootInstance(instanceId: number, resetAuth = false): Promise<void> {
     await this.stopSocket(instanceId);
+    const s = this.getOrCreateSession(instanceId);
+    s.qrRaw = null;
+    s.qrDataUrl = null;
+    s.qrUpdatedAt = null;
+    s.lastError = null;
+    s.reconnectAttempts = 0;
+    if (resetAuth) {
+      await this.store.clearAuthKeys(instanceId);
+    }
     await this.startInstance(instanceId, true);
   }
 
@@ -850,7 +973,9 @@ export class BaileysManager {
 
   requireSocket(instanceId: number): WASocket {
     const sock = this.sessions.get(instanceId)?.sock;
-    if (!sock) throw new Error(`Instance ${instanceId} is not authorized/connected`);
+    if (!sock || !sock.user?.id) {
+      throw new Error(`Instance ${instanceId} is not linked to WhatsApp yet — scan QR first`);
+    }
     return sock;
   }
 
@@ -862,7 +987,7 @@ export class BaileysManager {
       if (!stored) throw new Error('Referenced uploaded media file was not found in storage');
       return { buffer: stored.buffer, mime: stored.mimeType };
     }
-    const safe = assertSafeHttpUrl(rawUrl, false);
+    const safe = await assertSafeHttpUrlResolved(rawUrl, false);
     const res = await fetch(safe.toString());
     if (!res.ok) throw new Error(`Failed downloading file URL (HTTP ${res.status})`);
     const mime = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';

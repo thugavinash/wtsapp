@@ -22,7 +22,18 @@ const { OutgoingQueueService } = await import('../src/services/queue.js');
 const { RateLimiter } = await import('../src/services/rateLimit.js');
 const { WebhookService } = await import('../src/services/webhooks.js');
 const { LocalStore } = await import('../src/store/localStore.js');
-const { assertSafeHttpUrl, chatIdToJid, evaluateAutomationFilter, jidToChatId, mergeSettings } = await import('../src/utils.js');
+const {
+  assertSafeHttpUrl,
+  chatIdToJid,
+  createSessionCookieValue,
+  evaluateAutomationFilter,
+  isPrivateOrReservedIp,
+  isWithinQuietHours,
+  jidToChatId,
+  mergeSettings,
+  signWebhookPayload,
+  verifySessionCookieValue,
+} = await import('../src/utils.js');
 const { DEFAULT_INSTANCE_SETTINGS } = await import('../src/types.js');
 
 describe('Core utilities & security', () => {
@@ -489,5 +500,165 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
       idMessage: 'ALLOW_ME',
     });
     assert.equal(await store.countNotifications(created.id), 1);
+  });
+
+  it('hardens SSRF IPv4/IPv6 checks, HMAC signing, session cookies, quiet hours & auto-pause', () => {
+    assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('::ffff:127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('fe80::1'), true);
+    assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+    assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
+    // Cloud metadata always blocked even when allowLocal=true
+    assert.throws(() => assertSafeHttpUrl('http://169.254.169.254/latest/meta-data/', true));
+
+    const sig1 = signWebhookPayload('mysecret', 1700000000, '{"hello":"world"}');
+    const sig2 = signWebhookPayload('mysecret', 1700000000, '{"hello":"world"}');
+    const sigBad = signWebhookPayload('wrong', 1700000000, '{"hello":"world"}');
+    assert.ok(sig1.startsWith('sha256='));
+    assert.equal(sig1, sig2);
+    assert.notEqual(sig1, sigBad);
+
+    const cookie = createSessionCookieValue('admin-secret-xyz', 60);
+    assert.equal(verifySessionCookieValue('admin-secret-xyz', cookie), true);
+    assert.equal(verifySessionCookieValue('other-secret', cookie), false);
+    assert.equal(verifySessionCookieValue('admin-secret-xyz', cookie + 'x'), false);
+
+    // Quiet hours: 22:00 -> 08:00 UTC
+    const quietSettings = mergeSettings(
+      {
+        webhookUrl: '',
+        webhookUrlToken: '',
+        delaySendMessagesMilliseconds: 3000,
+        markIncomingMessagesReaded: 'no',
+        incomingWebhook: 'yes',
+        outgoingWebhook: 'yes',
+        outgoingMessageWebhook: 'yes',
+        outgoingAPIMessageWebhook: 'no',
+        stateWebhook: 'yes',
+        editedMessageWebhook: 'yes',
+        deletedMessageWebhook: 'no',
+        incomingCallWebhook: 'no',
+        automationMode: 'all',
+        ignoreGroups: 'no',
+        automationAllowlist: [],
+        automationBlocklist: [],
+        pausedChats: [],
+        autoPauseOnManualReply: 'yes',
+        autoPauseDurationMinutes: 30,
+        pausedUntil: {},
+        dailyMessageLimit: 0,
+        quietHoursEnabled: 'yes',
+        quietHoursStart: '22:00',
+        quietHoursEnd: '08:00',
+        quietHoursTz: 'UTC',
+        disconnectAlertUrl: '',
+      },
+      {}
+    );
+    assert.equal(isWithinQuietHours(quietSettings, new Date('2026-12-25T23:30:00Z')), true);
+    assert.equal(isWithinQuietHours(quietSettings, new Date('2026-12-25T07:59:00Z')), true);
+    assert.equal(isWithinQuietHours(quietSettings, new Date('2026-12-25T12:00:00Z')), false);
+
+    // Auto-pause pausedUntil overrides incoming automation
+    const now = Date.now();
+    const autoPausedSettings = mergeSettings(quietSettings, {
+      quietHoursEnabled: 'no',
+      pausedUntil: { '919876543210@c.us': now + 60_000 },
+    });
+    assert.deepEqual(
+      evaluateAutomationFilter(autoPausedSettings, '919876543210@c.us', 'incomingMessageReceived', now),
+      { allowed: false, reason: 'auto_paused_manual_reply' }
+    );
+  });
+
+  it('supports HttpOnly cookie login, token rotation, daily cap, audit log & brute-force lockout', async () => {
+    // 1. Login with valid key -> sets HttpOnly SameSite=Strict cookie
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: 'test-admin-secret-12345' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('pingbox_session='));
+    assert.ok(setCookie.includes('HttpOnly'));
+    assert.ok(setCookie.includes('SameSite=Strict'));
+    const cookieHeader = setCookie.split(';')[0];
+
+    // 2. Access protected route with cookie only (no X-Admin-Key)
+    const statusRes = await fetch(`${baseUrl}/api/audit`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(statusRes.status, 200);
+    const auditRows = (await statusRes.json()) as Array<{ action: string }>;
+    assert.ok(auditRows.some((r) => r.action === 'login_ok'));
+
+    // 3. Malformed JSON returns 400 instead of 500
+    const badJson = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    assert.equal(badJson.status, 400);
+
+    // 4. Token rotation invalidates old token and enables new token
+    const inst = await store.createInstance({ name: 'Rotate Me', apiToken: 'pb_old_tok_123' });
+    const rotRes = await fetch(`${baseUrl}/api/instances/${inst.id}/rotate-token`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(rotRes.status, 200);
+    const rotJson = (await rotRes.json()) as { apiToken: string };
+    assert.notEqual(rotJson.apiToken, 'pb_old_tok_123');
+    const oldCheck = await fetch(`${baseUrl}/waInstance${inst.id}/getStateInstance/pb_old_tok_123`);
+    assert.equal(oldCheck.status, 401);
+    const newCheck = await fetch(`${baseUrl}/waInstance${inst.id}/getStateInstance/${rotJson.apiToken}`);
+    assert.equal(newCheck.status, 200);
+
+    // 5. Daily outgoing message cap blocks sending once reached
+    await fetch(`${baseUrl}/api/instances/${inst.id}/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ dailyMessageLimit: 1 }),
+    });
+    const send1 = await fetch(`${baseUrl}/api/instances/${inst.id}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ chatId: '919876543210@c.us', message: 'First ok' }),
+    });
+    assert.equal(send1.status, 200);
+    const send2 = await fetch(`${baseUrl}/api/instances/${inst.id}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ chatId: '919876543210@c.us', message: 'Second blocked' }),
+    });
+    assert.equal(send2.status, 400);
+
+    // 6. Webhook retries canceled on delete
+    await store.createWebhookDelivery({
+      instanceId: inst.id,
+      webhookType: 'incomingMessageReceived',
+      targetUrl: 'https://example.com/hook',
+      payload: { test: true },
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await fetch(`${baseUrl}/api/instances/${inst.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookieHeader },
+    });
+    const delivs = await store.listWebhookDeliveries(inst.id);
+    assert.equal(delivs[0]?.status, 'failed');
+
+    // 7. Brute-force lockout kicks in after 5 failed logins (429)
+    let lastStatus = 0;
+    for (let i = 0; i < 6; i++) {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'wrong-key-' + i }),
+      });
+      lastStatus = r.status;
+    }
+    assert.equal(lastStatus, 429);
   });
 });

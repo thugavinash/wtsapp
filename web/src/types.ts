@@ -26,6 +26,24 @@ export interface InstanceSettings {
   automationAllowlist: string[];
   automationBlocklist: string[];
   pausedChats: string[];
+  autoPauseOnManualReply: YesNo;
+  autoPauseDurationMinutes: number;
+  pausedUntil: Record<string, number>;
+  dailyMessageLimit: number;
+  quietHoursEnabled: YesNo;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  quietHoursTz: string;
+  disconnectAlertUrl: string;
+}
+
+export interface AuditEvent {
+  id: string;
+  action: string;
+  ip: string;
+  target?: string;
+  detail?: string;
+  timestamp: string;
 }
 
 export interface WaInstance {
@@ -105,6 +123,9 @@ export interface ChatMessage {
   senderName?: string | null;
   messageType: string;
   textContent?: string | null;
+  mediaUrl?: string | null;
+  mediaMime?: string | null;
+  mediaName?: string | null;
   status: string;
   timestampSec: number;
 }
@@ -119,4 +140,4 @@ export interface QueueJob {
   scheduledAt: string;
 }
 
-export type ViewId = 'deck' | 'lines' | 'flow' | 'console' | 'inbox';
+export type ViewId = 'home' | 'numbers' | 'automation' | 'api' | 'chats';

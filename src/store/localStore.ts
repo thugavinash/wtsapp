@@ -122,13 +122,13 @@ export class LocalStore implements DataStore {
   async listInstances(includeDeleted = false): Promise<WaInstanceRecord[]> {
     return this.db.instances
       .filter((i) => includeDeleted || !i.deleted)
-      .map((i) => ({ ...i, settings: { ...i.settings } }))
+      .map((i) => ({ ...i, settings: { ...DEFAULT_INSTANCE_SETTINGS, ...i.settings } }))
       .sort((a, b) => a.id - b.id);
   }
 
   async getInstance(id: number): Promise<WaInstanceRecord | null> {
     const found = this.db.instances.find((i) => i.id === id && !i.deleted);
-    return found ? { ...found, settings: { ...found.settings } } : null;
+    return found ? { ...found, settings: { ...DEFAULT_INSTANCE_SETTINGS, ...found.settings } } : null;
   }
 
   async createInstance(input: {
@@ -167,7 +167,7 @@ export class LocalStore implements DataStore {
     if (patch.lastConnectedAt !== undefined) found.lastConnectedAt = patch.lastConnectedAt;
     found.updatedAt = new Date().toISOString();
     this.scheduleSave();
-    return { ...found, settings: { ...found.settings } };
+    return { ...found, settings: { ...DEFAULT_INSTANCE_SETTINGS, ...found.settings } };
   }
 
   async updateInstanceSettings(id: number, settings: InstanceSettings): Promise<WaInstanceRecord | null> {
@@ -176,7 +176,16 @@ export class LocalStore implements DataStore {
     found.settings = { ...settings };
     found.updatedAt = new Date().toISOString();
     this.scheduleSave();
-    return { ...found, settings: { ...found.settings } };
+    return { ...found, settings: { ...DEFAULT_INSTANCE_SETTINGS, ...found.settings } };
+  }
+
+  async updateInstanceToken(id: number, apiToken: string): Promise<WaInstanceRecord | null> {
+    const found = this.db.instances.find((i) => i.id === id && !i.deleted);
+    if (!found) return null;
+    found.apiToken = apiToken;
+    found.updatedAt = new Date().toISOString();
+    this.scheduleSave();
+    return { ...found, settings: { ...DEFAULT_INSTANCE_SETTINGS, ...found.settings } };
   }
 
   async softDeleteInstance(id: number): Promise<boolean> {
@@ -282,6 +291,19 @@ export class LocalStore implements DataStore {
       .sort((a, b) => b.timestampSec - a.timestampSec)
       .slice(0, limit)
       .map((m) => ({ ...m }));
+  }
+
+  async countOutgoingSentToday(instanceId: number): Promise<number> {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const todayMs = startOfDay.getTime();
+    return this.db.messages.filter(
+      (m) =>
+        m.instanceId === instanceId &&
+        m.direction === 'outgoing' &&
+        m.status !== 'failed' &&
+        Date.parse(m.createdAt) >= todayMs
+    ).length;
   }
 
   async listChatSummaries(instanceId: number, limit = 50) {
@@ -666,6 +688,19 @@ export class LocalStore implements DataStore {
       .map((d) => ({ ...d }));
   }
 
+  async cancelPendingWebhookRetries(instanceId: number): Promise<number> {
+    let count = 0;
+    for (const d of this.db.webhookDeliveries) {
+      if (d.instanceId === instanceId && (d.status === 'pending' || d.status === 'retrying')) {
+        d.status = 'failed';
+        d.lastError = 'Instance deleted';
+        count++;
+      }
+    }
+    if (count > 0) this.scheduleSave();
+    return count;
+  }
+
   // ---- Stats ----
   async getStats() {
     const startOfDay = new Date();
@@ -684,7 +719,10 @@ export class LocalStore implements DataStore {
     }
     const dayMap = new Map(days.map((d) => [d.key, d]));
 
+    const activeIds = new Set(this.db.instances.filter((i) => !i.deleted).map((i) => i.id));
+
     for (const m of this.db.messages) {
+      if (!activeIds.has(m.instanceId)) continue;
       const ts = Date.parse(m.createdAt);
       if (ts >= todayMs) {
         if (m.direction === 'outgoing') outToday++;
@@ -697,8 +735,9 @@ export class LocalStore implements DataStore {
       }
     }
 
-    const delivered = this.db.webhookDeliveries.filter((w) => w.status === 'delivered');
-    const totalWh = this.db.webhookDeliveries.length;
+    const activeDeliveries = this.db.webhookDeliveries.filter((w) => activeIds.has(w.instanceId));
+    const delivered = activeDeliveries.filter((w) => w.status === 'delivered');
+    const totalWh = activeDeliveries.length;
     const avgLatency =
       delivered.length > 0
         ? Math.round(delivered.reduce((s, w) => s + (w.latencyMs || 0), 0) / delivered.length)
@@ -712,7 +751,9 @@ export class LocalStore implements DataStore {
       incomingToday: incToday,
       webhookSuccessRate: successRate,
       avgWebhookLatencyMs: avgLatency,
-      pendingQueueCount: this.db.outgoingQueue.filter((j) => j.status === 'pending').length,
+      pendingQueueCount: this.db.outgoingQueue.filter(
+        (j) => activeIds.has(j.instanceId) && j.status === 'pending'
+      ).length,
       dbApproxMb: Math.round((approxBytes / (1024 * 1024)) * 100) / 100,
       traffic7d: days.map(({ day, out, inc }) => ({ day, out, inc })),
     };

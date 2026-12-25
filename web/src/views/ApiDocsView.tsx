@@ -90,7 +90,15 @@ const METHODS: ApiMethodSpec[] = [
   { key: 'getStatusStatistic', verb: 'POST', cat: 'Status', desc: 'View delivery/read statistics for a status.', body: { idMessage: '3EB0...' } },
 ];
 
-export function ConsoleView({
+const CATEGORIES = ['All', 'Send', 'Account', 'Chat', 'Group', 'Journal', 'Status', 'Queue', 'Files', 'Contacts', 'Profile', 'Calls', 'Poll', 'Service'];
+
+function verbColor(verb: ApiMethodSpec['verb']): string {
+  if (verb === 'GET') return 'text-[var(--ok-fg)]';
+  if (verb === 'DELETE') return 'text-[var(--err-fg)]';
+  return 'text-[var(--info-fg)]';
+}
+
+export function ApiDocsView({
   instances,
   activeInstance,
   publicBaseUrl,
@@ -104,30 +112,35 @@ export function ConsoleView({
   onNotify: (msg: string) => void;
 }) {
   const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('All');
   const [activeKey, setActiveKey] = useState('sendMessage');
-  const [bodyText, setBodyText] = useState(JSON.stringify(METHODS.find((m) => m.key === 'sendMessage')!.body, null, 2));
-  const [resStatus, setResStatus] = useState('ready');
+  const [bodyText, setBodyText] = useState(
+    JSON.stringify(METHODS.find((m) => m.key === 'sendMessage')!.body, null, 2)
+  );
+  const [resStatus, setResStatus] = useState('Ready');
   const [resOk, setResOk] = useState<boolean | null>(null);
-  const [resText, setResText] = useState('// Click Send to test live');
+  const [resText, setResText] = useState('// Click Send Request to test live against your gateway');
   const [snipLang, setSnipLang] = useState<'n8n' | 'curl' | 'js' | 'py'>('n8n');
   const [mobilePane, setMobilePane] = useState<'list' | 'request'>('request');
 
   const method = useMemo(() => METHODS.find((m) => m.key === activeKey) || METHODS[0], [activeKey]);
   const baseUrl = publicBaseUrl || window.location.origin;
-  const endpointPath = activeInstance ? `/waInstance${activeInstance.id}/${method.key}/${activeInstance.apiToken}` : `/waInstance1101/${method.key}/YOUR_TOKEN`;
+  const endpointPath = activeInstance
+    ? `/waInstance${activeInstance.id}/${method.key}/${activeInstance.apiToken}`
+    : `/waInstance1101/${method.key}/YOUR_TOKEN`;
   const fullUrl = `${baseUrl}${endpointPath}`;
 
   const selectMethod = (m: ApiMethodSpec) => {
     setActiveKey(m.key);
     setBodyText(m.body ? JSON.stringify(m.body, null, 2) : '');
-    setResStatus('ready');
+    setResStatus('Ready');
     setResOk(null);
     setMobilePane('request');
   };
 
   const runLive = async () => {
     if (!activeInstance) return;
-    setResStatus('sending...');
+    setResStatus('Sending...');
     const t0 = performance.now();
     try {
       const res = await fetch(endpointPath, {
@@ -138,104 +151,289 @@ export function ConsoleView({
       const ms = Math.round(performance.now() - t0);
       const raw = await res.text();
       setResOk(res.ok);
-      setResStatus(`${res.status} · ${ms} ms`);
-      try { setResText(JSON.stringify(JSON.parse(raw), null, 2)); } catch { setResText(raw); }
+      setResStatus(`${res.status} · ${ms}ms`);
+      try {
+        setResText(JSON.stringify(JSON.parse(raw), null, 2));
+      } catch {
+        setResText(raw);
+      }
       onNotify(`${method.key} → HTTP ${res.status}`);
     } catch (e) {
       setResOk(false);
-      setResStatus('error');
+      setResStatus('Error');
       setResText(e instanceof Error ? e.message : 'Request failed');
     }
   };
 
   const snippet = useMemo(() => {
-    if (snipLang === 'n8n') return JSON.stringify({ name: `PINGBOX ${method.key}`, type: 'n8n-nodes-base.httpRequest', parameters: { method: method.verb, url: fullUrl, sendBody: method.verb === 'POST', jsonBody: method.verb === 'POST' ? bodyText : undefined } }, null, 2);
-    if (snipLang === 'curl') return method.verb === 'GET' ? `curl "${fullUrl}"` : `curl -X POST "${fullUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '${bodyText}'`;
-    if (snipLang === 'js') return method.verb === 'GET' ? `const res = await fetch("${fullUrl}");\nconsole.log(await res.json());` : `const res = await fetch("${fullUrl}", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify(${bodyText})\n});\nconsole.log(await res.json());`;
-    return method.verb === 'GET' ? `import requests\nprint(requests.get("${fullUrl}").json())` : `import requests\nprint(requests.post("${fullUrl}", json=${bodyText}).json())`;
+    if (snipLang === 'n8n') {
+      return JSON.stringify(
+        {
+          name: `PINGBOX ${method.key}`,
+          type: 'n8n-nodes-base.httpRequest',
+          parameters: {
+            method: method.verb,
+            url: fullUrl,
+            sendBody: method.verb === 'POST',
+            jsonBody: method.verb === 'POST' ? bodyText : undefined,
+          },
+        },
+        null,
+        2
+      );
+    }
+    if (snipLang === 'curl') {
+      return method.verb === 'GET' || method.verb === 'DELETE'
+        ? `curl -X ${method.verb} "${fullUrl}"`
+        : `curl -X POST "${fullUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '${bodyText}'`;
+    }
+    if (snipLang === 'js') {
+      return method.verb === 'GET' || method.verb === 'DELETE'
+        ? `const res = await fetch("${fullUrl}", { method: "${method.verb}" });\nconsole.log(await res.json());`
+        : `const res = await fetch("${fullUrl}", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify(${bodyText})\n});\nconsole.log(await res.json());`;
+    }
+    return method.verb === 'GET'
+      ? `import requests\nprint(requests.get("${fullUrl}").json())`
+      : method.verb === 'DELETE'
+      ? `import requests\nprint(requests.delete("${fullUrl}").json())`
+      : `import requests\nprint(requests.post("${fullUrl}", json=${bodyText}).json())`;
   }, [snipLang, method, fullUrl, bodyText]);
 
-  const filtered = METHODS.filter((m) => m.key.toLowerCase().includes(search.toLowerCase()) || m.cat.toLowerCase().includes(search.toLowerCase()));
+  const filtered = METHODS.filter((m) => {
+    const matchCat = category === 'All' || m.cat === category;
+    const q = search.trim().toLowerCase();
+    const matchQ = !q || m.key.toLowerCase().includes(q) || m.cat.toLowerCase().includes(q) || m.desc.toLowerCase().includes(q);
+    return matchCat && matchQ;
+  });
 
   return (
-    <section className="screen-in space-y-4">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">API Studio</h1>
-          <p className="text-xs text-[var(--muted)]">Live Green-API compatible playground — test directly against your backend &amp; copy into n8n.</p>
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-[var(--fg)]">API Docs</h1>
+          <p className="text-xs text-[var(--muted)]">
+            {METHODS.length} Green-API compatible endpoints — test live and copy n8n snippets.
+          </p>
         </div>
         {instances.length > 0 && activeInstance && (
-          <select value={activeInstance.id} onChange={(e) => onSelectInstance(Number(e.target.value))} className="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 font-mono text-xs">
-            {instances.map((i) => <option key={i.id} value={i.id}>{i.name} (#{i.id})</option>)}
+          <select
+            value={activeInstance.id}
+            onChange={(e) => onSelectInstance(Number(e.target.value))}
+            className="input-field rounded-md px-2.5 py-1.5 font-mono text-xs"
+          >
+            {instances.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.name} (#{i.id})
+              </option>
+            ))}
           </select>
         )}
       </div>
 
-      <div className="flex gap-1.5 rounded-2xl border border-[var(--border)] bg-[var(--card)]/85 p-1 text-xs lg:hidden">
-        <button onClick={() => setMobilePane('list')} className={`flex-1 rounded-xl py-2 font-semibold ${mobilePane === 'list' ? 'chip-pri' : 'text-[var(--muted)]'}`}>Endpoints ({METHODS.length})</button>
-        <button onClick={() => setMobilePane('request')} className={`flex-1 rounded-xl py-2 font-semibold ${mobilePane === 'request' ? 'chip-pri' : 'text-[var(--muted)]'}`}>{method.key}</button>
+      {/* Mobile pane switch */}
+      <div className="grid grid-cols-2 rounded-md border border-[var(--border)] bg-[var(--card)] p-0.5 text-xs lg:hidden">
+        <button
+          type="button"
+          onClick={() => setMobilePane('list')}
+          className={`rounded py-2 font-medium ${
+            mobilePane === 'list' ? 'bg-[var(--elevated)] text-[var(--fg)]' : 'text-[var(--muted)]'
+          }`}
+        >
+          Endpoints ({filtered.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('request')}
+          className={`rounded py-2 font-medium ${
+            mobilePane === 'request' ? 'bg-[var(--elevated)] text-[var(--fg)]' : 'text-[var(--muted)]'
+          }`}
+        >
+          {method.key}
+        </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <div className={`bento space-y-2.5 rounded-3xl p-3 lg:col-span-4 lg:block ${mobilePane === 'list' ? 'block' : 'hidden'}`}>
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Filter endpoints..." className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--primary)]" />
-          <div className="max-h-[460px] space-y-1.5 overflow-y-auto pr-1">
-            {filtered.map((m) => (
-              <button key={m.key} onClick={() => selectMethod(m)} className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs ${m.key === activeKey ? 'chip-pri font-semibold' : 'border-transparent bg-[var(--bg)]/75 hover:border-[var(--border)]'}`}>
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className={`font-mono font-bold ${m.verb === 'GET' ? 'text-[var(--success)]' : 'text-[var(--primary)]'}`}>{m.verb}</span>
-                  <span className="truncate font-mono">{m.key}</span>
-                </span>
-                <span className="shrink-0 text-[var(--muted)]">{m.cat}</span>
-              </button>
-            ))}
+      <div className="panel grid grid-cols-1 overflow-hidden rounded-lg lg:grid-cols-12">
+        {/* Left endpoint list */}
+        <div
+          className={`flex flex-col border-b border-[var(--border)] lg:col-span-4 lg:flex lg:border-b-0 lg:border-r ${
+            mobilePane === 'list' ? 'flex' : 'hidden'
+          }`}
+        >
+          <div className="space-y-2 border-b border-[var(--border)] p-3">
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search endpoints..."
+              className="input-field w-full rounded-md px-3 py-1.5 text-xs"
+            />
+            <div className="flex flex-wrap gap-1">
+              {CATEGORIES.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategory(cat)}
+                  className={`shrink-0 rounded px-2 py-1 text-[11px] font-medium transition ${
+                    category === cat
+                      ? 'bg-[var(--primary-soft)] text-[var(--primary-text)]'
+                      : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="max-h-[540px] divide-y divide-[var(--border)] overflow-y-auto">
+            {filtered.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[var(--muted)]">No matching endpoints.</div>
+            ) : (
+              filtered.map((m) => {
+                const active = m.key === activeKey;
+                return (
+                  <button
+                    key={m.key}
+                    type="button"
+                    onClick={() => selectMethod(m)}
+                    className={`flex w-full items-center justify-between gap-2 border-l-2 px-3 py-2 text-left text-xs transition ${
+                      active
+                        ? 'border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--fg)]'
+                        : 'border-transparent hover:bg-[var(--hover)]'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className={`w-9 shrink-0 font-mono text-[10px] font-semibold ${verbColor(m.verb)}`}>
+                        {m.verb === 'DELETE' ? 'DEL' : m.verb}
+                      </span>
+                      <span className="truncate font-mono text-[12px]">{m.key}</span>
+                    </span>
+                    <span className="shrink-0 text-[10px] text-[var(--muted)]">{m.cat}</span>
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
 
-        <div className={`space-y-4 lg:col-span-8 lg:block ${mobilePane === 'request' ? 'block' : 'hidden'}`}>
-          <div className="bento space-y-3.5 rounded-3xl p-4 sm:p-5">
-            <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-1.5">
-              <span className="rounded-xl chip-pri px-3 py-1.5 font-mono text-xs font-bold">{method.verb}</span>
-              <span className="min-w-0 flex-1 truncate px-1 font-mono text-xs">{fullUrl}</span>
-              <button disabled={!activeInstance} onClick={runLive} className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-1.5 text-xs font-semibold text-[var(--primary-foreground)] disabled:opacity-50">
-                <Play className="h-3 w-3" /> Send
+        {/* Right inspector */}
+        <div className={`space-y-5 p-4 sm:p-5 lg:col-span-8 lg:block ${mobilePane === 'request' ? 'block' : 'hidden'}`}>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="font-mono text-base font-semibold text-[var(--fg)]">{method.key}</h2>
+                <span className="badge-neutral rounded px-1.5 py-0.5 text-[10px]">{method.cat}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(fullUrl);
+                  onNotify('Endpoint URL copied');
+                }}
+                className="btn-ghost inline-flex items-center gap-1 rounded px-2 py-1 text-[11px]"
+              >
+                <Copy className="h-3 w-3" /> Copy URL
               </button>
             </div>
             <p className="text-xs text-[var(--muted)]">{method.desc}</p>
-            {method.verb === 'POST' && (
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-xs">
-                  <span className="font-mono text-[var(--muted)]">REQUEST JSON</span>
-                  <button onClick={() => { void navigator.clipboard?.writeText(bodyText); onNotify('Payload copied'); }} className="text-[var(--link)] hover:underline">Copy</button>
-                </div>
-                <textarea rows={6} value={bodyText} onChange={(e) => setBodyText(e.target.value)} className="w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3.5 font-mono text-xs text-[var(--code-fg)] focus:outline-none focus:ring-2 focus:ring-[var(--primary)]" />
-              </div>
-            )}
           </div>
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            <div className="bento space-y-2 rounded-3xl p-4">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-xs font-bold text-[var(--muted)]">LIVE RESPONSE</span>
-                <span className={`rounded-full px-2.5 py-0.5 font-mono text-xs ${resOk === null ? 'chip-dim' : resOk ? 'chip-ok' : 'chip-err'}`}>{resStatus}</span>
+
+          {/* Request bar */}
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg)] p-1.5">
+            <span className={`rounded bg-[var(--elevated)] px-2 py-1 font-mono text-[11px] font-semibold ${verbColor(method.verb)}`}>
+              {method.verb}
+            </span>
+            <span className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap px-1 font-mono text-[11px] text-[var(--fg-secondary)]">
+              {fullUrl}
+            </span>
+            <button
+              type="button"
+              disabled={!activeInstance}
+              onClick={runLive}
+              className="btn-primary inline-flex shrink-0 items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium"
+            >
+              <Play className="h-3 w-3" /> Send Request
+            </button>
+          </div>
+
+          {/* Request JSON */}
+          {method.verb === 'POST' && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-[var(--muted)]">Request Body (JSON)</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(bodyText);
+                    onNotify('Payload copied');
+                  }}
+                  className="text-[var(--muted)] hover:text-[var(--fg)]"
+                >
+                  Copy
+                </button>
               </div>
-              <pre className="min-h-[150px] overflow-x-auto rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3.5 font-mono text-xs text-[var(--code-fg)]">{resText}</pre>
+              <textarea
+                rows={6}
+                value={bodyText}
+                onChange={(e) => setBodyText(e.target.value)}
+                className="input-field w-full rounded-md p-3 font-mono text-xs text-[var(--code-fg)]"
+              />
             </div>
-            <div className="bento space-y-2 rounded-3xl p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex gap-1">
+          )}
+
+          {/* Response + Snippet */}
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-[var(--muted)]">Response</span>
+                <span
+                  className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                    resOk === null ? 'badge-neutral' : resOk ? 'badge-ok' : 'badge-err'
+                  }`}
+                >
+                  {resStatus}
+                </span>
+              </div>
+              <pre className="min-h-[160px] max-h-[260px] overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11px] text-[var(--code-fg)]">
+                {resText}
+              </pre>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <div className="flex items-center gap-1">
                   {(['n8n', 'curl', 'js', 'py'] as const).map((l) => (
-                    <button key={l} onClick={() => setSnipLang(l)} className={`rounded-lg px-2 py-0.5 font-mono text-xs uppercase ${snipLang === l ? 'chip-pri' : 'chip-dim'}`}>{l}</button>
+                    <button
+                      key={l}
+                      type="button"
+                      onClick={() => setSnipLang(l)}
+                      className={`rounded px-2 py-0.5 font-mono text-[10px] uppercase transition ${
+                        snipLang === l
+                          ? 'bg-[var(--primary-soft)] text-[var(--primary-text)]'
+                          : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
+                      }`}
+                    >
+                      {l}
+                    </button>
                   ))}
                 </div>
-                <button onClick={() => { void navigator.clipboard?.writeText(snippet); onNotify(`${snipLang.toUpperCase()} snippet copied`); }} className="inline-flex items-center gap-1 text-xs text-[var(--link)] hover:underline">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(snippet);
+                    onNotify(`${snipLang.toUpperCase()} snippet copied`);
+                  }}
+                  className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--fg)]"
+                >
                   <Copy className="h-3 w-3" /> Copy
                 </button>
               </div>
-              <pre className="min-h-[150px] overflow-x-auto rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3.5 font-mono text-xs text-[var(--code-fg)]">{snippet}</pre>
+              <pre className="min-h-[160px] max-h-[260px] overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11px] text-[var(--code-fg)]">
+                {snippet}
+              </pre>
             </div>
           </div>
         </div>
       </div>
-    </section>
+    </div>
   );
 }

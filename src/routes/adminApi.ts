@@ -2,30 +2,73 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { config } from '../config.js';
 import { generateToken, safeEqual } from '../crypto.js';
 import type { BaileysManager } from '../baileys/manager.js';
+import type { AuditLogService } from '../services/audit.js';
 import type { OutgoingQueueService } from '../services/queue.js';
+import { BruteForceGuard } from '../services/rateLimit.js';
 import type { WebhookService } from '../services/webhooks.js';
 import type { DataStore } from '../store/types.js';
 import { DEFAULT_INSTANCE_SETTINGS, type LiveEvent } from '../types.js';
-import { assertSafeHttpUrl, chatIdToJid, jidToChatId, mergeSettings, normalizePhoneDigits } from '../utils.js';
+import {
+  assertSafeHttpUrl,
+  chatIdToJid,
+  createSessionCookieValue,
+  jidToChatId,
+  mergeSettings,
+  normalizePhoneDigits,
+  parseCookies,
+  verifySessionCookieValue,
+} from '../utils.js';
 
-function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  // If ADMIN_API_KEY is unset in non-production, allow seamless local dev dashboard access.
-  if (!config.adminApiKey) {
-    if (config.isProd) {
-      res.status(503).json({ error: 'ADMIN_API_KEY must be set in production' });
-      return;
-    }
-    next();
-    return;
+const SESSION_COOKIE = 'pingbox_session';
+const loginGuard = new BruteForceGuard(5, 5 * 60_000, 5 * 60_000);
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function isAuthorizedRequest(req: Request): boolean {
+  if (!config.adminApiKey) return !config.isProd;
+
+  // 1) HttpOnly signed session cookie (preferred for browser & SSE)
+  const cookies = parseCookies(req.headers.cookie);
+  if (verifySessionCookieValue(config.adminApiKey, cookies[SESSION_COOKIE])) {
+    return true;
   }
 
+  // 2) Explicit header token (for CLI / automation / tests)
   const headerKey =
     (req.headers['x-admin-key'] as string | undefined) ||
     req.headers.authorization?.replace(/^Bearer\s+/i, '') ||
-    (typeof req.query.key === 'string' ? req.query.key : '');
+    // Allow query key only outside production (prevents prod proxy/access-log leaks)
+    (!config.isProd && typeof req.query.key === 'string' ? req.query.key : '');
 
-  if (!headerKey || !safeEqual(config.adminApiKey, headerKey.trim())) {
-    res.status(401).json({ error: 'Unauthorized — valid X-Admin-Key required' });
+  return Boolean(headerKey && safeEqual(config.adminApiKey, headerKey.trim()));
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = config.isProd || req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const parts = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/',
+    `Max-Age=${7 * 24 * 3600}`,
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res: Response): void {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+}
+
+function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  if (!config.adminApiKey && config.isProd) {
+    res.status(503).json({ error: 'ADMIN_API_KEY must be set in production' });
+    return;
+  }
+  if (!isAuthorizedRequest(req)) {
+    res.status(401).json({ error: 'Unauthorized — please sign in' });
     return;
   }
   next();
@@ -36,21 +79,70 @@ export function createAdminRouter(deps: {
   baileys: BaileysManager;
   webhooks: WebhookService;
   queue: OutgoingQueueService;
+  audit: AuditLogService;
 }): Router {
-  const { store, baileys, webhooks, queue } = deps;
+  const { store, baileys, webhooks, queue, audit } = deps;
   const router = Router();
 
-  // Public auth status check so UI knows whether to show unlock prompt
-  router.get('/auth/status', (_req, res) => {
+  // Public auth status check so UI knows whether to show login prompt
+  router.get('/auth/status', (req, res) => {
     res.json({
       requiresKey: Boolean(config.adminApiKey),
+      authenticated: isAuthorizedRequest(req),
       storageMode: store.mode,
       publicBaseUrl: config.publicBaseUrl,
     });
   });
 
+  // Cookie login endpoint with IP brute-force protection
+  router.post('/auth/login', (req, res) => {
+    const ip = getClientIp(req);
+    if (!config.adminApiKey) {
+      res.json({ ok: true, requiresKey: false });
+      return;
+    }
+    const check = loginGuard.check(ip);
+    if (check.blocked) {
+      audit.record({ action: 'login_locked', ip, detail: `retry in ${check.retryAfterSec}s` });
+      res.status(429).json({
+        error: `Too many failed attempts. Try again in ${check.retryAfterSec}s.`,
+      });
+      return;
+    }
+    const key = String(req.body?.key || '').trim();
+    if (!key || !safeEqual(config.adminApiKey, key)) {
+      const fail = loginGuard.recordFailure(ip);
+      audit.record({
+        action: fail.locked ? 'login_locked' : 'login_fail',
+        ip,
+        detail: fail.locked ? `locked ${fail.retryAfterSec}s` : 'invalid key',
+      });
+      res.status(fail.locked ? 429 : 401).json({
+        error: fail.locked
+          ? `Account locked for ${fail.retryAfterSec}s after repeated failures.`
+          : 'Invalid admin key',
+      });
+      return;
+    }
+    loginGuard.reset(ip);
+    setSessionCookie(req, res, createSessionCookieValue(config.adminApiKey));
+    audit.record({ action: 'login_ok', ip });
+    res.json({ ok: true });
+  });
+
+  router.post('/auth/logout', (req, res) => {
+    clearSessionCookie(res);
+    audit.record({ action: 'logout', ip: getClientIp(req) });
+    res.json({ ok: true });
+  });
+
   // Protect all remaining dashboard endpoints
   router.use(requireAdminAuth);
+
+  router.get('/audit', (req, res) => {
+    const limit = Number(req.query.limit || 50);
+    res.json(audit.list(limit));
+  });
 
   router.get('/overview', async (_req, res) => {
     const [instances, stats, recentDeliveries] = await Promise.all([
@@ -143,6 +235,12 @@ export function createAdminRouter(deps: {
         tag: 'SYS',
         summary: `Created line ${created.name} (#${created.id})`,
       });
+      audit.record({
+        action: 'instance_created',
+        ip: getClientIp(req),
+        target: `#${created.id}`,
+        detail: created.name,
+      });
       if (!config.isTest) {
         void baileys.startInstance(created.id);
       }
@@ -164,8 +262,12 @@ export function createAdminRouter(deps: {
       if (typeof patch.webhookUrl === 'string' && patch.webhookUrl.trim()) {
         assertSafeHttpUrl(patch.webhookUrl.trim(), !config.isProd);
       }
+      if (typeof patch.disconnectAlertUrl === 'string' && patch.disconnectAlertUrl.trim()) {
+        assertSafeHttpUrl(patch.disconnectAlertUrl.trim(), !config.isProd);
+      }
       const next = mergeSettings(inst.settings, patch);
       const updated = await store.updateInstanceSettings(id, next);
+      audit.record({ action: 'settings_updated', ip: getClientIp(req), target: `#${id}` });
       webhooks.emitLive({
         type: 'state',
         instanceId: id,
@@ -190,8 +292,8 @@ export function createAdminRouter(deps: {
       res.json({ type: 'alreadyLogged', state: inst.state, qrDataUrl: null });
       return;
     }
-    let snap = baileys.getQrSnapshot(id);
-    if (!snap.qrDataUrl && !config.isTest && req.query.start !== '0') {
+    const snap = baileys.getQrSnapshot(id);
+    if (!snap.qrDataUrl && !snap.connecting && !config.isTest && req.query.start !== '0') {
       void baileys.startInstance(id);
     }
     res.json({
@@ -199,7 +301,33 @@ export function createAdminRouter(deps: {
       state: inst.state,
       qrDataUrl: snap.qrDataUrl,
       updatedAt: snap.updatedAt,
+      expiresAt: snap.expiresAt,
+      lastError: snap.lastError,
+      connecting: snap.connecting,
     });
+  });
+
+  router.post('/instances/:id/rotate-token', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const inst = await store.getInstance(id);
+      if (!inst) {
+        res.status(404).json({ error: 'Instance not found' });
+        return;
+      }
+      const newToken = generateToken('pb_live_');
+      const updated = await store.updateInstanceToken(id, newToken);
+      audit.record({ action: 'token_rotated', ip: getClientIp(req), target: `#${id}` });
+      webhooks.emitLive({
+        type: 'state',
+        instanceId: id,
+        tag: 'SYS',
+        summary: `Rotated API token for #${id}`,
+      });
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Rotate failed' });
+    }
   });
 
   router.post('/instances/:id/pair', async (req, res) => {
@@ -219,8 +347,9 @@ export function createAdminRouter(deps: {
 
   router.post('/instances/:id/reboot', async (req, res) => {
     const id = Number(req.params.id);
-    if (!config.isTest) void baileys.rebootInstance(id);
-    res.json({ isReboot: true });
+    const resetAuth = req.query.reset === '1' || req.body?.reset === true;
+    if (!config.isTest) void baileys.rebootInstance(id, resetAuth);
+    res.json({ isReboot: true, resetAuth });
   });
 
   router.post('/instances/:id/logout', async (req, res) => {
@@ -235,8 +364,12 @@ export function createAdminRouter(deps: {
     await Promise.all([
       store.clearOutgoingQueue(id),
       store.clearNotifications(id),
+      store.cancelPendingWebhookRetries(id),
     ]);
     const ok = await store.softDeleteInstance(id);
+    if (ok) {
+      audit.record({ action: 'instance_deleted', ip: getClientIp(req), target: `#${id}` });
+    }
     res.json({ deleted: ok });
   });
 
@@ -259,18 +392,75 @@ export function createAdminRouter(deps: {
     }
   });
 
+  const avatarCache = new Map<string, { url: string; expiresAt: number }>();
+
   // ---- Inbox / Chats ----
   router.get('/instances/:id/chats', async (req, res) => {
     const id = Number(req.params.id);
-    const summaries = await store.listChatSummaries(id, 50);
+    const summaries = await store.listChatSummaries(id, 150);
     res.json(summaries);
   });
 
   router.get('/instances/:id/chats/:chatId/messages', async (req, res) => {
     const id = Number(req.params.id);
     const chatId = jidToChatId(chatIdToJid(decodeURIComponent(String(req.params.chatId))));
-    const history = await store.getChatHistory(id, chatId, 80);
+    const history = await store.getChatHistory(id, chatId, 120);
     res.json(history.reverse());
+  });
+
+  router.get('/instances/:id/avatar', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const rawChat = String(req.query.chatId || '').trim();
+      if (!rawChat) {
+        res.json({ urlAvatar: '' });
+        return;
+      }
+      const chatId = jidToChatId(chatIdToJid(rawChat));
+      const key = `${id}::${chatId}`;
+      const cached = avatarCache.get(key);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json({ urlAvatar: cached.url });
+        return;
+      }
+      const urlAvatar = await baileys.getAvatar(id, chatId).catch(() => '');
+      avatarCache.set(key, { url: urlAvatar, expiresAt: Date.now() + 10 * 60_000 });
+      res.json({ urlAvatar });
+    } catch {
+      res.json({ urlAvatar: '' });
+    }
+  });
+
+  router.get('/instances/:id/media', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const key = String(req.query.key || '').trim();
+      if (!key || key.includes('..') || !key.startsWith(`${id}/`)) {
+        res.status(403).json({ error: 'Forbidden media path' });
+        return;
+      }
+      const file = await store.downloadMedia(key);
+      if (!file) {
+        res.status(404).json({ error: 'Media not found' });
+        return;
+      }
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(file.buffer);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Media error' });
+    }
+  });
+
+  router.post('/instances/:id/chats/:chatId/read', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const chatId = jidToChatId(chatIdToJid(decodeURIComponent(String(req.params.chatId))));
+      await baileys.readChat(id, chatId).catch(() => {});
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: false });
+    }
   });
 
   router.post('/instances/:id/send', async (req, res) => {

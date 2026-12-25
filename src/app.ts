@@ -9,6 +9,7 @@ import { createAdminRouter } from './routes/adminApi.js';
 import { createGreenApiMiddleware } from './routes/greenApi.js';
 import { createHealthRouter } from './routes/health.js';
 import { createPartnerApiMiddleware } from './routes/partnerApi.js';
+import { AuditLogService } from './services/audit.js';
 import type { OutgoingQueueService } from './services/queue.js';
 import { RateLimiter } from './services/rateLimit.js';
 import type { WebhookService } from './services/webhooks.js';
@@ -19,11 +20,14 @@ export interface AppContext {
   baileys: BaileysManager;
   webhooks: WebhookService;
   queue: OutgoingQueueService;
+  audit?: AuditLogService;
 }
 
 export function createApp(ctx: AppContext) {
   const app = express();
   const limiter = new RateLimiter(config.rateLimitRps);
+  const adminLimiter = new RateLimiter(config.adminRateLimitRps);
+  const audit = ctx.audit ?? new AuditLogService();
 
   app.set('trust proxy', 1);
   app.use(
@@ -34,13 +38,33 @@ export function createApp(ctx: AppContext) {
           scriptSrc: ["'self'"],
           styleSrc: ["'self'", "'unsafe-inline'"],
           imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-          connectSrc: ["'self'", 'ws:', 'wss:', 'http:', 'https:'],
+          connectSrc: ["'self'", 'ws:', 'wss:'],
           fontSrc: ["'self'", 'data:'],
+          frameAncestors: ["'none'"],
         },
       },
+      referrerPolicy: { policy: 'same-origin' },
     })
   );
-  app.use(cors());
+
+  // Restrict browser CORS to configured allowed origins (same-origin always allowed)
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        const normalized = origin.replace(/\/+$/, '');
+        if (
+          config.allowedOrigins.includes(normalized) ||
+          (!config.isProd && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized))
+        ) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
+      credentials: true,
+    })
+  );
+
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 
@@ -63,8 +87,21 @@ export function createApp(ctx: AppContext) {
       store: ctx.store,
       baileys: ctx.baileys,
       limiter,
+      audit,
     })
   );
+
+  // Rate-limit Admin dashboard API per IP
+  app.use('/api', (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const rl = adminLimiter.consume(`admin:${ip}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(rl.retryAfterMs / 1000)));
+      res.status(429).json({ error: 'Too many requests — slow down' });
+      return;
+    }
+    next();
+  });
 
   // PINGBOX dashboard API (/api/*)
   app.use(
@@ -74,6 +111,7 @@ export function createApp(ctx: AppContext) {
       baileys: ctx.baileys,
       webhooks: ctx.webhooks,
       queue: ctx.queue,
+      audit,
     })
   );
 
@@ -99,16 +137,21 @@ export function createApp(ctx: AppContext) {
       res.json({
         name: 'PINGBOX WhatsApp Gateway',
         status: 'online',
-        hint: 'Run `npm run build` to build and serve the Signal OS dashboard UI.',
+        hint: 'Run `npm run build` to build and serve the dashboard UI.',
         health: '/health',
       });
     });
   }
 
-  // Error handler (never leak stack traces in production)
-  app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    res.status(500).json({
-      error: config.isProd ? 'Internal server error' : err.message,
+  // Error handler — return 400 for malformed JSON, never leak stack traces in production
+  app.use((err: Error & { type?: string; status?: number }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON request body' });
+      return;
+    }
+    const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+    res.status(status).json({
+      error: config.isProd && status === 500 ? 'Internal server error' : err.message,
     });
   });
 

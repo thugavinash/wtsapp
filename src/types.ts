@@ -26,6 +26,15 @@ export interface InstanceSettings {
   automationAllowlist: string[];
   automationBlocklist: string[];
   pausedChats: string[];
+  autoPauseOnManualReply: YesNo;
+  autoPauseDurationMinutes: number;
+  pausedUntil: Record<string, number>;
+  dailyMessageLimit: number;
+  quietHoursEnabled: YesNo;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  quietHoursTz: string;
+  disconnectAlertUrl: string;
 }
 
 export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
@@ -46,7 +55,25 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   automationAllowlist: [],
   automationBlocklist: [],
   pausedChats: [],
+  autoPauseOnManualReply: 'yes',
+  autoPauseDurationMinutes: 30,
+  pausedUntil: {},
+  dailyMessageLimit: 0,
+  quietHoursEnabled: 'no',
+  quietHoursStart: '22:00',
+  quietHoursEnd: '08:00',
+  quietHoursTz: 'Asia/Kolkata',
+  disconnectAlertUrl: '',
 };
+
+export interface AuditEvent {
+  id: string;
+  action: string;
+  ip: string;
+  target?: string;
+  detail?: string;
+  timestamp: string;
+}
 
 export interface WaInstanceRecord {
   id: number;

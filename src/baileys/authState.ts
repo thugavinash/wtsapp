@@ -47,6 +47,8 @@ export async function useEncryptedDbAuthState(
   };
 
   const creds: AuthenticationCreds = (await readJson<AuthenticationCreds>('creds')) || initAuthCreds();
+  // Serialize creds writes so rapid pairing bursts never persist out of order on async stores (Supabase).
+  let saveChain: Promise<void> = Promise.resolve();
 
   return {
     state: {
@@ -86,7 +88,10 @@ export async function useEncryptedDbAuthState(
       },
     },
     saveCreds: async () => {
-      await writeBatch({ creds });
+      saveChain = saveChain
+        .catch(() => {})
+        .then(() => writeBatch({ creds }));
+      await saveChain;
     },
   };
 }

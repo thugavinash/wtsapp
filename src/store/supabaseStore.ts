@@ -186,6 +186,18 @@ export class SupabaseStore implements DataStore {
     return data ? mapInstance(data) : null;
   }
 
+  async updateInstanceToken(id: number, apiToken: string): Promise<WaInstanceRecord | null> {
+    const { data, error } = await this.client
+      .from('wa_instances')
+      .update({ api_token: apiToken })
+      .eq('id', id)
+      .eq('deleted', false)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data ? mapInstance(data) : null;
+  }
+
   async softDeleteInstance(id: number): Promise<boolean> {
     const { data, error } = await this.client
       .from('wa_instances')
@@ -325,6 +337,20 @@ export class SupabaseStore implements DataStore {
     const { data, error } = await q;
     if (error) throw new Error(error.message);
     return (data || []).map(mapMessage);
+  }
+
+  async countOutgoingSentToday(instanceId: number): Promise<number> {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const { count, error } = await this.client
+      .from('wa_messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('instance_id', instanceId)
+      .eq('direction', 'outgoing')
+      .neq('status', 'failed')
+      .gte('created_at', startOfDay.toISOString());
+    if (error) throw new Error(error.message);
+    return count || 0;
   }
 
   async listChatSummaries(instanceId: number, limit = 50) {
@@ -805,6 +831,17 @@ export class SupabaseStore implements DataStore {
       .limit(limit);
     if (error) throw new Error(error.message);
     return (data || []).map(mapWebhook);
+  }
+
+  async cancelPendingWebhookRetries(instanceId: number): Promise<number> {
+    const { data, error } = await this.client
+      .from('wa_webhook_deliveries')
+      .update({ status: 'failed', last_error: 'Instance deleted' })
+      .eq('instance_id', instanceId)
+      .in('status', ['pending', 'retrying'])
+      .select('id');
+    if (error) throw new Error(error.message);
+    return (data || []).length;
   }
 
   // ---- Stats ----

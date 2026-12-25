@@ -5,6 +5,7 @@ import { BaileysManager } from './baileys/manager.js';
 import { config } from './config.js';
 import { safeEqual } from './crypto.js';
 import { logger } from './logger.js';
+import { AuditLogService } from './services/audit.js';
 import { OutgoingQueueService } from './services/queue.js';
 import { WebhookService } from './services/webhooks.js';
 import { createStore } from './store/index.js';
@@ -15,11 +16,12 @@ async function main() {
   const store = createStore();
   await store.init();
 
+  const audit = new AuditLogService();
   const webhooks = new WebhookService(store);
   const baileys = new BaileysManager(store, webhooks);
   const queue = new OutgoingQueueService(store, baileys, webhooks);
 
-  const app = createApp({ store, baileys, webhooks, queue });
+  const app = createApp({ store, baileys, webhooks, queue, audit });
   const server = http.createServer(app);
 
   // Green-API compatible WebSocket QR stream: WSS /waInstance{id}/scanqrcode/{token}

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Search } from 'lucide-react';
+import { CornerDownLeft, Search } from 'lucide-react';
 
 export interface CmdAction {
   label: string;
-  hint: string;
+  group: string;
   run: () => void;
 }
 
@@ -17,53 +17,94 @@ export function CommandPalette({
   actions: CmdAction[];
 }) {
   const [query, setQuery] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
       setQuery('');
-      setTimeout(() => inputRef.current?.focus(), 20);
+      setActiveIdx(0);
+      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }, [open]);
 
   if (!open) return null;
-  const filtered = actions.filter((a) => a.label.toLowerCase().includes(query.toLowerCase()));
+
+  const filtered = actions.filter(
+    (a) =>
+      a.label.toLowerCase().includes(query.toLowerCase()) ||
+      a.group.toLowerCase().includes(query.toLowerCase())
+  );
+  const safeIdx = Math.min(activeIdx, Math.max(0, filtered.length - 1));
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-20">
-      <div className="fixed inset-0 bg-black/55 backdrop-blur-sm" onClick={onClose} />
-      <div className="glass-dock relative z-10 w-full max-w-lg overflow-hidden rounded-2xl">
-        <div className="flex items-center gap-2.5 border-b border-[var(--border)] px-4 py-3">
-          <Search className="h-4 w-4 text-[var(--muted)]" />
+      <div className="fixed inset-0 bg-black/70" onClick={onClose} />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
+        className="panel modal-enter relative z-10 w-full max-w-lg overflow-hidden rounded-lg"
+      >
+        <div className="flex items-center gap-2.5 border-b border-[var(--border)] px-3.5 py-2.5">
+          <Search className="h-4 w-4 shrink-0 text-[var(--muted)]" />
           <input
             ref={inputRef}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump anywhere or trigger an action..."
-            className="w-full bg-transparent text-sm text-[var(--fg)] focus:outline-none"
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveIdx((i) => Math.min(filtered.length - 1, i + 1));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveIdx((i) => Math.max(0, i - 1));
+              } else if (e.key === 'Enter' && filtered[safeIdx]) {
+                e.preventDefault();
+                onClose();
+                filtered[safeIdx].run();
+              }
+            }}
+            placeholder="Search pages or actions..."
+            className="w-full bg-transparent text-sm text-[var(--fg)] placeholder:text-[#5f5f68] focus:outline-none"
           />
           <button
+            type="button"
             onClick={onClose}
-            className="rounded-md border border-[var(--border)] px-2 py-0.5 font-mono text-xs text-[var(--muted)]"
+            className="rounded border border-[var(--border-strong)] bg-[var(--elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)] hover:text-[var(--fg)]"
           >
             ESC
           </button>
         </div>
-        <div className="max-h-72 space-y-1 overflow-y-auto p-2">
+        <div className="max-h-72 overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-[var(--muted)]">No matching command.</div>
+            <div className="px-3 py-8 text-center text-xs text-[var(--muted)]">
+              No matching commands.
+            </div>
           ) : (
-            filtered.map((a) => (
+            filtered.map((a, idx) => (
               <button
                 key={a.label}
+                type="button"
+                onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => {
                   onClose();
                   a.run();
                 }}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-xs hover:bg-[var(--bg)]/80"
+                className={`flex w-full items-center justify-between gap-3 rounded-md border px-3 py-2 text-left text-xs transition ${
+                  idx === safeIdx
+                    ? 'border-[var(--primary-border)] bg-[var(--primary-soft)] text-[var(--fg)]'
+                    : 'border-transparent text-[var(--fg-secondary)]'
+                }`}
               >
-                <span className="font-medium">{a.label}</span>
-                <span className="rounded-full chip-dim px-2 py-0.5 font-mono">{a.hint}</span>
+                <span className="truncate font-medium">{a.label}</span>
+                <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-[var(--muted)]">
+                  <span>{a.group}</span>
+                  {idx === safeIdx && <CornerDownLeft className="h-3 w-3" />}
+                </span>
               </button>
             ))
           )}

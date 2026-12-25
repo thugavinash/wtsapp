@@ -1,4 +1,5 @@
 import type {
+  AuditEvent,
   ChatMessage,
   ChatSummary,
   InstanceSettings,
@@ -8,34 +9,17 @@ import type {
   WebhookDelivery,
 } from './types';
 
-const ADMIN_KEY_STORAGE = 'pingbox_admin_key';
-
-export function getStoredAdminKey(): string {
-  try {
-    return localStorage.getItem(ADMIN_KEY_STORAGE) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setStoredAdminKey(key: string): void {
-  try {
-    if (key) localStorage.setItem(ADMIN_KEY_STORAGE, key);
-    else localStorage.removeItem(ADMIN_KEY_STORAGE);
-  } catch {
-    // ignore storage errors
-  }
-}
-
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const key = getStoredAdminKey();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string>) || {}),
   };
-  if (key) headers['X-Admin-Key'] = key;
 
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    ...init,
+    headers,
+  });
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -57,21 +41,44 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   authStatus: () =>
-    req<{ requiresKey: boolean; storageMode: 'supabase' | 'local'; publicBaseUrl: string }>('/api/auth/status'),
+    req<{
+      requiresKey: boolean;
+      authenticated: boolean;
+      storageMode: 'supabase' | 'local';
+      publicBaseUrl: string;
+    }>('/api/auth/status'),
+  login: (key: string) =>
+    req<{ ok: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ key }),
+    }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  listAudit: (limit = 40) => req<AuditEvent[]>(`/api/audit?limit=${limit}`),
   overview: () => req<OverviewResponse>('/api/overview'),
   listInstances: () => req<WaInstance[]>('/api/instances'),
   createInstance: (input: { name: string; webhookUrl?: string; delaySendMessagesMilliseconds?: number }) =>
     req<WaInstance>('/api/instances', { method: 'POST', body: JSON.stringify(input) }),
   updateSettings: (id: number, patch: Partial<InstanceSettings>) =>
     req<WaInstance>(`/api/instances/${id}/settings`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  rotateToken: (id: number) =>
+    req<WaInstance>(`/api/instances/${id}/rotate-token`, { method: 'POST' }),
   getQr: (id: number, start = true) =>
-    req<{ type: string; state: string; qrDataUrl: string | null }>(`/api/instances/${id}/qr?start=${start ? 1 : 0}`),
+    req<{
+      type: string;
+      state: string;
+      qrDataUrl: string | null;
+      updatedAt?: number | null;
+      expiresAt?: number | null;
+      lastError?: string | null;
+      connecting?: boolean;
+    }>(`/api/instances/${id}/qr?start=${start ? 1 : 0}`),
   pairWithPhone: (id: number, phoneNumber: string) =>
     req<{ status: boolean; code: string }>(`/api/instances/${id}/pair`, {
       method: 'POST',
       body: JSON.stringify({ phoneNumber }),
     }),
-  rebootInstance: (id: number) => req(`/api/instances/${id}/reboot`, { method: 'POST' }),
+  rebootInstance: (id: number, reset = false) =>
+    req(`/api/instances/${id}/reboot${reset ? '?reset=1' : ''}`, { method: 'POST' }),
   logoutInstance: (id: number) => req(`/api/instances/${id}/logout`, { method: 'POST' }),
   deleteInstance: (id: number) => req(`/api/instances/${id}`, { method: 'DELETE' }),
   testWebhook: (id: number, webhookUrl?: string, webhookUrlToken?: string) =>
@@ -82,6 +89,14 @@ export const api = {
   listChats: (id: number) => req<ChatSummary[]>(`/api/instances/${id}/chats`),
   listChatMessages: (id: number, chatId: string) =>
     req<ChatMessage[]>(`/api/instances/${id}/chats/${encodeURIComponent(chatId)}/messages`),
+  getAvatar: (id: number, chatId: string) =>
+    req<{ urlAvatar: string }>(`/api/instances/${id}/avatar?chatId=${encodeURIComponent(chatId)}`),
+  markChatRead: (id: number, chatId: string) =>
+    req<{ ok: boolean }>(`/api/instances/${id}/chats/${encodeURIComponent(chatId)}/read`, {
+      method: 'POST',
+    }),
+  mediaSrc: (id: number, key: string) =>
+    `/api/instances/${id}/media?key=${encodeURIComponent(key)}`,
   sendChat: (id: number, chatId: string, message: string) =>
     req<{ idMessage: string; scheduledAt: string }>(`/api/instances/${id}/send`, {
       method: 'POST',
@@ -107,6 +122,6 @@ export const api = {
 };
 
 export function createEventStreamUrl(): string {
-  const key = getStoredAdminKey();
-  return key ? `/api/events?key=${encodeURIComponent(key)}` : '/api/events';
+  // Uses HttpOnly SameSite=Strict session cookie — no admin key leaked into query strings!
+  return '/api/events';
 }

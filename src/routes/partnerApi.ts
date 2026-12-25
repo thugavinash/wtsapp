@@ -2,19 +2,22 @@ import type { Request, Response, NextFunction } from 'express';
 import { config } from '../config.js';
 import { generateToken, safeEqual } from '../crypto.js';
 import type { BaileysManager } from '../baileys/manager.js';
-import type { RateLimiter } from '../services/rateLimit.js';
+import type { AuditLogService } from '../services/audit.js';
+import { BruteForceGuard, type RateLimiter } from '../services/rateLimit.js';
 import type { DataStore } from '../store/types.js';
 import { mergeSettings } from '../utils.js';
 import { DEFAULT_INSTANCE_SETTINGS } from '../types.js';
 
 const PARTNER_RE = /^\/partner\/([a-zA-Z]+)\/([^/]+)\/?$/;
+const partnerGuard = new BruteForceGuard(10, 5 * 60_000, 5 * 60_000);
 
 export function createPartnerApiMiddleware(deps: {
   store: DataStore;
   baileys: BaileysManager;
   limiter: RateLimiter;
+  audit?: AuditLogService;
 }) {
-  const { store, baileys, limiter } = deps;
+  const { store, baileys, limiter, audit } = deps;
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const match = PARTNER_RE.exec(req.path);
@@ -26,10 +29,20 @@ export function createPartnerApiMiddleware(deps: {
     const methodName = match[1];
     const token = decodeURIComponent(match[2]);
 
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const bf = partnerGuard.check(ip);
+    if (bf.blocked) {
+      res.status(429).json({ error: `Too many failed partner auth attempts. Retry in ${bf.retryAfterSec}s.` });
+      return;
+    }
+
     if (!config.partnerToken || !safeEqual(config.partnerToken, token)) {
+      partnerGuard.recordFailure(ip);
+      audit?.record({ action: 'partner_auth_fail', ip, target: methodName });
       res.status(401).json({ error: 'Invalid or unconfigured partnerToken' });
       return;
     }
+    partnerGuard.reset(ip);
 
     const rl = limiter.consume('partner:global');
     if (!rl.allowed) {
@@ -83,8 +96,10 @@ export function createPartnerApiMiddleware(deps: {
           await Promise.all([
             store.clearOutgoingQueue(idInstance),
             store.clearNotifications(idInstance),
+            store.cancelPendingWebhookRetries(idInstance),
           ]);
           const ok = await store.softDeleteInstance(idInstance);
+          if (ok) audit?.record({ action: 'instance_deleted', ip, target: `#${idInstance}`, detail: 'partner' });
           res.json({ deleteInstanceAccount: ok });
           return;
         }

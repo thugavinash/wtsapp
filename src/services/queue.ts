@@ -47,6 +47,15 @@ export class OutgoingQueueService {
     const inst = await this.store.getInstance(instanceId);
     if (!inst) throw new Error(`Instance ${instanceId} not found`);
 
+    // Enforce optional daily outgoing cap to reduce ban risk
+    const dailyLimit = inst.settings.dailyMessageLimit || 0;
+    if (dailyLimit > 0) {
+      const sentToday = await this.store.countOutgoingSentToday(instanceId);
+      if (sentToday >= dailyLimit) {
+        throw new Error(`Daily outgoing limit reached (${sentToday}/${dailyLimit}). Raise it in n8n Automation.`);
+      }
+    }
+
     const delayMs = Math.max(500, inst.settings.delaySendMessagesMilliseconds || 3000);
     const lastScheduled = await this.store.getLastScheduledAt(instanceId);
     const now = Date.now();

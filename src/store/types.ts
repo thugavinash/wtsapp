@@ -39,6 +39,7 @@ export interface DataStore {
     patch: { state: InstanceState; phoneNumber?: string | null; wid?: string | null; lastConnectedAt?: string | null }
   ): Promise<WaInstanceRecord | null>;
   updateInstanceSettings(id: number, settings: InstanceSettings): Promise<WaInstanceRecord | null>;
+  updateInstanceToken(id: number, apiToken: string): Promise<WaInstanceRecord | null>;
   softDeleteInstance(id: number): Promise<boolean>;
 
   // Encrypted Auth State (Baileys creds + signal keys)
@@ -52,6 +53,7 @@ export interface DataStore {
   getMessage(instanceId: number, messageId: string): Promise<WaMessageRecord | null>;
   getChatHistory(instanceId: number, chatId: string, count?: number): Promise<WaMessageRecord[]>;
   listRecentMessages(instanceId: number, direction?: 'incoming' | 'outgoing', minutes?: number, limit?: number): Promise<WaMessageRecord[]>;
+  countOutgoingSentToday(instanceId: number): Promise<number>;
   listChatSummaries(instanceId: number, limit?: number): Promise<
     Array<{
       chatId: string;
@@ -130,6 +132,7 @@ export interface DataStore {
   getWebhookDelivery(id: number): Promise<WebhookDeliveryRecord | null>;
   listWebhookDeliveries(instanceId?: number, limit?: number): Promise<WebhookDeliveryRecord[]>;
   listDueWebhookRetries(limit?: number): Promise<WebhookDeliveryRecord[]>;
+  cancelPendingWebhookRetries(instanceId: number): Promise<number>;
 
   // Stats for Deck
   getStats(): Promise<{

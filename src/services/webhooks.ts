@@ -4,7 +4,7 @@ import { config } from '../config.js';
 import { logger } from '../logger.js';
 import type { DataStore } from '../store/types.js';
 import type { InstanceSettings, LiveEvent, WaInstanceRecord } from '../types.js';
-import { assertSafeHttpUrl, evaluateAutomationFilter } from '../utils.js';
+import { assertSafeHttpUrlResolved, evaluateAutomationFilter, signWebhookPayload } from '../utils.js';
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
@@ -160,14 +160,18 @@ export class WebhookService {
     const attempts = rec.attempts + 1;
 
     try {
-      const safeUrl = assertSafeHttpUrl(rec.targetUrl, !config.isProd);
+      const safeUrl = await assertSafeHttpUrlResolved(rec.targetUrl, !config.isProd);
+      const rawBody = JSON.stringify(rec.payload);
+      const tsSec = Math.floor(Date.now() / 1000);
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'User-Agent': 'PINGBOX-Webhook/1.0',
+        'X-Pingbox-Timestamp': String(tsSec),
       };
       if (authToken) {
         headers.Authorization = authToken;
         headers['X-Pingbox-Token'] = authToken;
+        headers['X-Pingbox-Signature'] = signWebhookPayload(authToken, tsSec, rawBody);
       }
 
       const controller = new AbortController();
@@ -177,7 +181,7 @@ export class WebhookService {
         res = await fetch(safeUrl.toString(), {
           method: 'POST',
           headers,
-          body: JSON.stringify(rec.payload),
+          body: rawBody,
           signal: controller.signal,
         });
       } finally {
@@ -244,8 +248,9 @@ export class WebhookService {
     if (!targetUrl) {
       throw new Error('webhookUrl is required');
     }
-    const safeUrl = assertSafeHttpUrl(targetUrl, !config.isProd);
+    const safeUrl = await assertSafeHttpUrlResolved(targetUrl, !config.isProd);
     const token = overrideToken ?? instance.settings.webhookUrlToken;
+    const tsSec = Math.floor(Date.now() / 1000);
     const payload = {
       typeWebhook: 'ping',
       instanceData: {
@@ -253,16 +258,19 @@ export class WebhookService {
         wid: instance.wid || '',
         typeInstance: 'whatsapp',
       },
-      timestamp: Math.floor(Date.now() / 1000),
+      timestamp: tsSec,
       message: 'PINGBOX test signal for n8n verification',
     };
+    const rawBody = JSON.stringify(payload);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'User-Agent': 'PINGBOX-Webhook/1.0',
+      'X-Pingbox-Timestamp': String(tsSec),
     };
     if (token) {
       headers.Authorization = token;
       headers['X-Pingbox-Token'] = token;
+      headers['X-Pingbox-Signature'] = signWebhookPayload(token, tsSec, rawBody);
     }
 
     const start = Date.now();
@@ -272,7 +280,7 @@ export class WebhookService {
       const res = await fetch(safeUrl.toString(), {
         method: 'POST',
         headers,
-        body: JSON.stringify(payload),
+        body: rawBody,
         signal: controller.signal,
       });
       const latencyMs = Date.now() - start;
@@ -294,6 +302,45 @@ export class WebhookService {
       };
     } finally {
       clearTimeout(timeout);
+    }
+  }
+
+  async sendDisconnectAlert(instance: WaInstanceRecord, state: string, reason: string): Promise<void> {
+    const targetUrl = (instance.settings.disconnectAlertUrl || '').trim();
+    if (!targetUrl) return;
+    try {
+      const safeUrl = await assertSafeHttpUrlResolved(targetUrl, !config.isProd);
+      const tsSec = Math.floor(Date.now() / 1000);
+      const payload = {
+        typeWebhook: 'disconnectAlert',
+        instanceData: {
+          idInstance: instance.id,
+          name: instance.name,
+          wid: instance.wid || '',
+        },
+        state,
+        reason,
+        text: `PINGBOX Alert: "${instance.name}" (#${instance.id}) disconnected (${state}: ${reason})`,
+        timestamp: tsSec,
+      };
+      const rawBody = JSON.stringify(payload);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'PINGBOX-Webhook/1.0',
+        'X-Pingbox-Timestamp': String(tsSec),
+      };
+      if (instance.settings.webhookUrlToken) {
+        headers['X-Pingbox-Signature'] = signWebhookPayload(instance.settings.webhookUrlToken, tsSec, rawBody);
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), config.webhookTimeoutMs);
+      try {
+        await fetch(safeUrl.toString(), { method: 'POST', headers, body: rawBody, signal: controller.signal });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err) {
+      logger.warn({ instanceId: instance.id, err }, 'Disconnect alert delivery failed');
     }
   }
 
