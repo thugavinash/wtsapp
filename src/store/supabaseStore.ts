@@ -899,25 +899,30 @@ export class SupabaseStore implements DataStore {
     sevenDaysAgo.setUTCHours(0, 0, 0, 0);
     const startOfToday = new Date();
     startOfToday.setUTCHours(0, 0, 0, 0);
+    const sevenDaysAgoSec = Math.floor(sevenDaysAgo.getTime() / 1000);
+    const startOfTodaySec = Math.floor(startOfToday.getTime() / 1000);
 
-    const [{ data: msgs }, { data: whs }, { count: pendingCount }, { count: totalMsgs }] = await Promise.all([
-      this.client
-        .from('wa_messages')
-        .select('direction, created_at')
-        .gte('created_at', sevenDaysAgo.toISOString())
-        .limit(5000),
-      this.client
-        .from('wa_webhook_deliveries')
-        .select('status, latency_ms')
-        .gte('created_at', sevenDaysAgo.toISOString())
-        .limit(2000),
-      this.client
-        .from('wa_outgoing_queue')
-        .select('id', { count: 'exact', head: true })
-        .eq('status', 'pending'),
-      this.client.from('wa_messages').select('id', { count: 'exact', head: true }),
-    ]);
+    const [activeInsts, { data: msgs }, { data: whs }, { count: pendingCount }, { count: totalMsgs }] =
+      await Promise.all([
+        this.listInstances(false),
+        this.client
+          .from('wa_messages')
+          .select('instance_id, direction, timestamp_sec')
+          .gte('timestamp_sec', sevenDaysAgoSec)
+          .limit(5000),
+        this.client
+          .from('wa_webhook_deliveries')
+          .select('instance_id, status, latency_ms')
+          .gte('created_at', sevenDaysAgo.toISOString())
+          .limit(2000),
+        this.client
+          .from('wa_outgoing_queue')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'pending'),
+        this.client.from('wa_messages').select('id', { count: 'exact', head: true }),
+      ]);
 
+    const activeIds = new Set(activeInsts.map((i) => i.id));
     const days: Array<{ day: string; key: string; out: number; inc: number }> = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
@@ -933,20 +938,23 @@ export class SupabaseStore implements DataStore {
     let outToday = 0;
     let incToday = 0;
     for (const m of msgs || []) {
-      const created = String(m.created_at);
-      if (Date.parse(created) >= startOfToday.getTime()) {
+      if (!activeIds.has(Number(m.instance_id))) continue;
+      const tsSec = Number(m.timestamp_sec || 0);
+      if (tsSec >= startOfTodaySec) {
         if (m.direction === 'outgoing') outToday++;
         else incToday++;
       }
-      const b = dayMap.get(created.slice(0, 10));
+      const dayKey = new Date(tsSec * 1000).toISOString().slice(0, 10);
+      const b = dayMap.get(dayKey);
       if (b) {
         if (m.direction === 'outgoing') b.out++;
         else b.inc++;
       }
     }
 
-    const delivered = (whs || []).filter((w) => w.status === 'delivered');
-    const totalWh = (whs || []).length;
+    const activeWhs = (whs || []).filter((w) => activeIds.has(Number(w.instance_id)));
+    const delivered = activeWhs.filter((w) => w.status === 'delivered');
+    const totalWh = activeWhs.length;
     const avgLatency =
       delivered.length > 0
         ? Math.round(delivered.reduce((s, w) => s + Number(w.latency_ms || 0), 0) / delivered.length)

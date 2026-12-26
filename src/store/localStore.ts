@@ -770,12 +770,13 @@ export class LocalStore implements DataStore {
 
     for (const m of this.db.messages) {
       if (!activeIds.has(m.instanceId)) continue;
-      const ts = Date.parse(m.createdAt);
-      if (ts >= todayMs) {
+      // Use the actual WhatsApp message timestamp so old synced history isn't counted as "today"
+      const tsMs = (m.timestampSec ? m.timestampSec * 1000 : Date.parse(m.createdAt));
+      if (tsMs >= todayMs) {
         if (m.direction === 'outgoing') outToday++;
         else incToday++;
       }
-      const bucket = dayMap.get(m.createdAt.slice(0, 10));
+      const bucket = dayMap.get(new Date(tsMs).toISOString().slice(0, 10));
       if (bucket) {
         if (m.direction === 'outgoing') bucket.out++;
         else bucket.inc++;
