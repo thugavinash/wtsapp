@@ -3,6 +3,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  extractMessageContent,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
@@ -69,7 +70,7 @@ export function extractLocalMediaKeyFromUrl(inst: WaInstanceRecord, rawUrl: stri
   }
 }
 
-function extractMessageInfo(msg: Record<string, unknown> | undefined | null): {
+function extractMessageInfo(rawMsg: Record<string, unknown> | undefined | null): {
   typeMessage: string;
   text: string;
   mediaNode?: Record<string, unknown>;
@@ -81,7 +82,10 @@ function extractMessageInfo(msg: Record<string, unknown> | undefined | null): {
   pollData?: { name: string; options: Array<{ optionName: string }>; multipleAnswers: boolean };
   quotedMessage?: { stanzaId?: string; participant?: string };
 } {
-  if (!msg) return { typeMessage: 'unknown', text: '' };
+  if (!rawMsg) return { typeMessage: 'unknown', text: '' };
+  // Unwrap ephemeralMessage, viewOnceMessage(V2), documentWithCaptionMessage, etc.
+  const unwrapped = extractMessageContent(rawMsg as Parameters<typeof extractMessageContent>[0]);
+  const msg = (unwrapped as Record<string, unknown> | undefined) || rawMsg;
 
   if (typeof msg.conversation === 'string') {
     return { typeMessage: 'textMessage', text: msg.conversation };
@@ -634,24 +638,41 @@ export class BaileysManager {
         const recentMsgs = [...(messages || [])]
           .filter((m) => Boolean(m.message && m.key?.remoteJid && m.key?.id))
           .sort((a, b) => Number(b.messageTimestamp || 0) - Number(a.messageTimestamp || 0))
-          .slice(0, 300);
+          .slice(0, 600);
 
-        let savedCount = 0;
+        const msgBatch: Array<{
+          instanceId: number;
+          messageId: string;
+          chatId: string;
+          direction: 'incoming' | 'outgoing';
+          senderJid: string | null;
+          senderName: string | null;
+          messageType: string;
+          textContent: string;
+          mediaMime: string | null;
+          mediaName: string | null;
+          status: 'sent' | 'received';
+          rawPayload: Record<string, unknown>;
+          timestampSec: number;
+        }> = [];
+
         for (const m of recentMsgs) {
           const msgId = m.key.id || '';
-          const chatId = jidToChatId(m.key.remoteJid);
-          if (!msgId || !chatId) continue;
+          const altJid = (m.key as { remoteJidAlt?: string }).remoteJidAlt;
+          const rawJid = m.key.remoteJid?.endsWith('@lid') && altJid ? altJid : m.key.remoteJid;
+          const chatId = jidToChatId(rawJid);
+          if (!msgId || !chatId || chatId === 'status@broadcast') continue;
           const info = extractMessageInfo(m.message as Record<string, unknown>);
-          if (info.typeMessage === 'protocolMessage') continue;
+          if (info.typeMessage === 'protocolMessage' || (info.typeMessage === 'unknown' && !info.text)) continue;
           const fromMe = Boolean(m.key.fromMe);
           const tsRaw = Number(m.messageTimestamp || nowSec());
           const tsSec = Number.isFinite(tsRaw) ? tsRaw : nowSec();
-          await this.store.upsertMessage({
+          msgBatch.push({
             instanceId,
             messageId: msgId,
             chatId,
             direction: fromMe ? 'outgoing' : 'incoming',
-            senderJid: jidToChatId(m.key.participant || m.key.remoteJid),
+            senderJid: jidToChatId(m.key.participant || rawJid),
             senderName: m.pushName || contactBatch.get(chatId)?.name || null,
             messageType: info.typeMessage,
             textContent: info.text,
@@ -661,8 +682,12 @@ export class BaileysManager {
             rawPayload: { key: m.key, timestampSec: tsSec },
             timestampSec: tsSec,
           });
-          savedCount++;
         }
+
+        if (msgBatch.length > 0) {
+          await this.store.upsertMessages(msgBatch);
+        }
+        const savedCount = msgBatch.length;
 
         logger.info(
           { instanceId, chats: contactBatch.size, messages: savedCount },
@@ -688,8 +713,10 @@ export class BaileysManager {
       for (const m of messages) {
         if (!m.message || !m.key?.remoteJid) continue;
         const msgId = m.key.id || '';
-        const chatId = jidToChatId(m.key.remoteJid);
-        const senderJid = jidToChatId(m.key.participant || m.key.remoteJid);
+        const altJid = (m.key as { remoteJidAlt?: string }).remoteJidAlt;
+        const rawJid = m.key.remoteJid.endsWith('@lid') && altJid ? altJid : m.key.remoteJid;
+        const chatId = jidToChatId(rawJid);
+        const senderJid = jidToChatId(m.key.participant || rawJid);
         const fromMe = Boolean(m.key.fromMe);
         const info = extractMessageInfo(m.message as Record<string, unknown>);
 

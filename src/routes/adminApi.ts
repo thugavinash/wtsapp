@@ -397,7 +397,7 @@ export function createAdminRouter(deps: {
   // ---- Inbox / Chats ----
   router.get('/instances/:id/chats', async (req, res) => {
     const id = Number(req.params.id);
-    const summaries = await store.listChatSummaries(id, 150);
+    const summaries = await store.listChatSummaries(id, 400);
     res.json(summaries);
   });
 

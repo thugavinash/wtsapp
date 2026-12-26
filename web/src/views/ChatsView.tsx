@@ -146,7 +146,7 @@ export function ChatsView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [queueJobs, setQueueJobs] = useState<QueueJob[]>([]);
   const [search, setSearch] = useState('');
-  const [chatFilter, setChatFilter] = useState<'all' | 'direct' | 'groups'>('all');
+  const [chatFilter, setChatFilter] = useState<'all' | 'direct' | 'groups' | 'contacts'>('all');
   const [paneTab, setPaneTab] = useState<'chats' | 'queue'>('chats');
   const [showNewChat, setShowNewChat] = useState(false);
   const [newChatId, setNewChatId] = useState('');
@@ -168,7 +168,8 @@ export function ChatsView({
     setChats(c);
     setQueueJobs(q);
     if (m) setMessages(m);
-    if (!currentChat && c[0] && window.innerWidth >= 1024) setActiveChatId(c[0].chatId);
+    const firstActive = c.find((x) => x.messageCount > 0) || c[0];
+    if (!currentChat && firstActive && window.innerWidth >= 1024) setActiveChatId(firstActive.chatId);
   }, [activeInstance?.id]);
 
   // Initial load + fast 2s live polling (also refreshes open thread!)
@@ -208,17 +209,26 @@ export function ChatsView({
     }
   }, [messages.length, activeChatId]);
 
+  const realChatCount = useMemo(() => chats.filter((c) => c.messageCount > 0).length, [chats]);
+  const contactOnlyCount = useMemo(() => chats.filter((c) => c.messageCount === 0).length, [chats]);
+
   const filteredChats = useMemo(() => {
     const q = search.trim().toLowerCase();
     return chats.filter((c) => {
+      if (q) {
+        // Search across both active chats AND saved contacts
+        return (
+          c.name.toLowerCase().includes(q) ||
+          c.chatId.toLowerCase().includes(q) ||
+          c.lastMessage.toLowerCase().includes(q)
+        );
+      }
+      if (chatFilter === 'contacts') return c.messageCount === 0;
+      // Main Chats tabs (All / Direct / Groups) show ONLY real conversations with messages!
+      if (c.messageCount === 0) return false;
       if (chatFilter === 'direct' && c.isGroup) return false;
       if (chatFilter === 'groups' && !c.isGroup) return false;
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        c.chatId.toLowerCase().includes(q) ||
-        c.lastMessage.toLowerCase().includes(q)
-      );
+      return true;
     });
   }, [chats, search, chatFilter]);
 
@@ -400,11 +410,12 @@ export function ChatsView({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {([
-                  { id: 'all', label: 'All' },
+                  { id: 'all', label: `All (${realChatCount})` },
                   { id: 'direct', label: 'Direct' },
                   { id: 'groups', label: 'Groups' },
+                  { id: 'contacts', label: `Contacts (${contactOnlyCount})` },
                 ] as const).map((tab) => (
                   <button
                     key={tab.id}
@@ -438,8 +449,14 @@ export function ChatsView({
               <div className="flex flex-col items-center justify-center gap-2 px-5 py-16 text-center">
                 <MessageSquare className="h-6 w-6 text-[var(--muted)]" />
                 <p className="text-xs text-[var(--muted)]">
-                  {chats.length > 0
-                    ? 'No chats match your filter.'
+                  {search.trim()
+                    ? 'No chats or contacts match your search.'
+                    : chatFilter === 'contacts'
+                    ? 'No extra contacts synced yet.'
+                    : realChatCount === 0 && contactOnlyCount > 0
+                    ? `Syncing recent WhatsApp messages... (${contactOnlyCount} contacts available in the Contacts tab).`
+                    : chats.length > 0
+                    ? 'No chats in this filter.'
                     : isAuth
                     ? 'Connected — syncing your WhatsApp chats & messages...'
                     : 'No chats yet. Scan QR in Numbers to load your real WhatsApp inbox.'}
@@ -482,7 +499,7 @@ export function ChatsView({
                         </div>
                         <div className="mt-0.5 flex items-center justify-between gap-1.5">
                           <span className="truncate text-[11px] text-[var(--muted)]">
-                            {c.lastDirection === 'outgoing' ? 'You: ' : ''}
+                            {c.messageCount > 0 && c.lastDirection === 'outgoing' ? 'You: ' : ''}
                             {c.lastMessage}
                           </span>
                           <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] ${st.cls}`}>

@@ -389,10 +389,15 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
       headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
     });
     assert.equal(chatsRes.status, 200);
-    const chats = (await chatsRes.json()) as Array<{ chatId: string; name: string }>;
+    const chats = (await chatsRes.json()) as Array<{ chatId: string; name: string; messageCount: number; lastTimestampSec: number }>;
     assert.ok(chats.some((c) => c.chatId === '919000111222@c.us' && c.name === 'Synced Friend'));
     assert.ok(chats.some((c) => c.chatId === '1203630999888@g.us' && c.name === 'Synced Group'));
     assert.ok(!chats.some((c) => c.chatId === 'status@broadcast'));
+    // Real conversations with messages must ALWAYS sort strictly before zero-message contacts
+    const firstZeroIdx = chats.findIndex((c) => c.messageCount === 0);
+    const lastRealIdx = chats.reduce((acc, c, i) => (c.messageCount > 0 ? i : acc), -1);
+    assert.ok(lastRealIdx >= 0 && firstZeroIdx > lastRealIdx);
+    assert.equal(chats[firstZeroIdx].lastTimestampSec, 0);
 
     // Subsequent null-name contact update must NOT erase existing name
     await store.upsertContacts([

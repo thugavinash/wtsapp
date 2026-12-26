@@ -20,6 +20,7 @@ import type {
   WebhookDeliveryStatus,
 } from '../types.js';
 import type { DataStore, MediaUploadResult } from './types.js';
+import { jidToChatId } from '../utils.js';
 
 function mapInstance(row: Record<string, unknown>): WaInstanceRecord {
   return {
@@ -281,6 +282,37 @@ export class SupabaseStore implements DataStore {
     return mapMessage(data);
   }
 
+  async upsertMessages(msgs: Array<Omit<WaMessageRecord, 'id' | 'createdAt'>>): Promise<void> {
+    if (msgs.length === 0) return;
+    const dedup = new Map<string, Omit<WaMessageRecord, 'id' | 'createdAt'>>();
+    for (const m of msgs) {
+      dedup.set(`${m.instanceId}::${m.messageId}`, m);
+    }
+    const unique = [...dedup.values()];
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50).map((msg) => ({
+        instance_id: msg.instanceId,
+        message_id: msg.messageId,
+        chat_id: msg.chatId,
+        direction: msg.direction,
+        sender_jid: msg.senderJid ?? null,
+        sender_name: msg.senderName ?? null,
+        message_type: msg.messageType,
+        text_content: msg.textContent ?? null,
+        media_url: msg.mediaUrl ?? null,
+        media_mime: msg.mediaMime ?? null,
+        media_name: msg.mediaName ?? null,
+        status: msg.status,
+        raw_payload: msg.rawPayload ?? null,
+        timestamp_sec: msg.timestampSec,
+      }));
+      const { error } = await this.client
+        .from('wa_messages')
+        .upsert(chunk, { onConflict: 'instance_id,message_id' });
+      if (error) throw new Error(error.message);
+    }
+  }
+
   async updateMessageStatus(
     instanceId: number,
     messageId: string,
@@ -353,10 +385,20 @@ export class SupabaseStore implements DataStore {
     return count || 0;
   }
 
-  async listChatSummaries(instanceId: number, limit = 50) {
-    const recent = await this.listRecentMessages(instanceId, undefined, undefined, 400);
+  async listChatSummaries(instanceId: number, limit = 300) {
+    const recent = await this.listRecentMessages(instanceId, undefined, undefined, 1000);
     const contacts = await this.listContacts(instanceId);
     const contactMap = new Map(contacts.map((c) => [c.chatId, c]));
+    const contactByLid = new Map<string, WaContactRecord>();
+    for (const c of contacts) {
+      if (c.lid) contactByLid.set(jidToChatId(c.lid), c);
+    }
+    const resolveName = (chatId: string, fallback?: string | null) =>
+      contactMap.get(chatId)?.name ||
+      contactByLid.get(chatId)?.name ||
+      fallback ||
+      chatId.split('@')[0];
+
     const map = new Map<
       string,
       {
@@ -375,7 +417,7 @@ export class SupabaseStore implements DataStore {
       if (!existing) {
         map.set(m.chatId, {
           chatId: m.chatId,
-          name: contactMap.get(m.chatId)?.name || m.senderName || m.chatId.split('@')[0],
+          name: resolveName(m.chatId, m.senderName),
           isGroup: m.chatId.endsWith('@g.us'),
           lastMessage: m.textContent || `[${m.messageType}]`,
           lastDirection: m.direction,
@@ -386,20 +428,27 @@ export class SupabaseStore implements DataStore {
         existing.messageCount++;
       }
     }
+    // Append synced contacts with 0 messages LAST (timestamp 0) so they never bury real WhatsApp chats!
     for (const c of contacts) {
       if (c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
       map.set(c.chatId, {
         chatId: c.chatId,
         name: c.name || c.chatId.split('@')[0],
         isGroup: c.isGroup,
-        lastMessage: 'No recent messages synced yet',
+        lastMessage: 'Contact · tap to start chat',
         lastDirection: 'incoming',
-        lastTimestampSec: Math.floor(Date.parse(c.updatedAt || new Date().toISOString()) / 1000) || 0,
+        lastTimestampSec: 0,
         messageCount: 0,
       });
     }
     return [...map.values()]
-      .sort((a, b) => b.lastTimestampSec - a.lastTimestampSec)
+      .sort((a, b) => {
+        const aHas = a.messageCount > 0 ? 1 : 0;
+        const bHas = b.messageCount > 0 ? 1 : 0;
+        if (aHas !== bHas) return bHas - aHas;
+        if (a.lastTimestampSec !== b.lastTimestampSec) return b.lastTimestampSec - a.lastTimestampSec;
+        return a.name.localeCompare(b.name);
+      })
       .slice(0, limit);
   }
 

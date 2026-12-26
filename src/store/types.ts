@@ -49,6 +49,7 @@ export interface DataStore {
 
   // Messages Journal
   upsertMessage(msg: Omit<WaMessageRecord, 'id' | 'createdAt'>): Promise<WaMessageRecord>;
+  upsertMessages(msgs: Array<Omit<WaMessageRecord, 'id' | 'createdAt'>>): Promise<void>;
   updateMessageStatus(instanceId: number, messageId: string, status: MessageStatus, textContent?: string): Promise<void>;
   getMessage(instanceId: number, messageId: string): Promise<WaMessageRecord | null>;
   getChatHistory(instanceId: number, chatId: string, count?: number): Promise<WaMessageRecord[]>;

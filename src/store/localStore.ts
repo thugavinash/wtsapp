@@ -20,6 +20,7 @@ import type {
   WebhookDeliveryStatus,
 } from '../types.js';
 import type { DataStore, MediaUploadResult } from './types.js';
+import { jidToChatId } from '../utils.js';
 
 interface LocalDbShape {
   seq: {
@@ -244,6 +245,34 @@ export class LocalStore implements DataStore {
     return { ...created };
   }
 
+  async upsertMessages(msgs: Array<Omit<WaMessageRecord, 'id' | 'createdAt'>>): Promise<void> {
+    if (msgs.length === 0) return;
+    const now = new Date().toISOString();
+    const index = new Map<string, WaMessageRecord>();
+    for (const existing of this.db.messages) {
+      index.set(`${existing.instanceId}::${existing.messageId}`, existing);
+    }
+    for (const msg of msgs) {
+      const key = `${msg.instanceId}::${msg.messageId}`;
+      const existing = index.get(key);
+      if (existing) {
+        Object.assign(existing, msg);
+      } else {
+        const created: WaMessageRecord = {
+          ...msg,
+          id: this.db.seq.message++,
+          createdAt: now,
+        };
+        this.db.messages.push(created);
+        index.set(key, created);
+      }
+    }
+    if (this.db.messages.length > 5000) {
+      this.db.messages = this.db.messages.slice(-4000);
+    }
+    this.scheduleSave();
+  }
+
   async updateMessageStatus(
     instanceId: number,
     messageId: string,
@@ -319,11 +348,24 @@ export class LocalStore implements DataStore {
         messageCount: number;
       }
     >();
+    const prefix = `${instanceId}::`;
+    const contactByChat = new Map<string, WaContactRecord>();
+    const contactByLid = new Map<string, WaContactRecord>();
+    for (const [k, c] of Object.entries(this.db.contacts)) {
+      if (!k.startsWith(prefix)) continue;
+      contactByChat.set(c.chatId, c);
+      if (c.lid) contactByLid.set(jidToChatId(c.lid), c);
+    }
+    const resolveName = (chatId: string, fallback?: string | null) =>
+      contactByChat.get(chatId)?.name ||
+      contactByLid.get(chatId)?.name ||
+      fallback ||
+      chatId.split('@')[0];
+
     for (const m of this.db.messages) {
       if (m.instanceId !== instanceId || m.chatId === 'status@broadcast') continue;
-      const contact = this.db.contacts[`${instanceId}::${m.chatId}`];
       const existing = map.get(m.chatId);
-      const label = contact?.name || m.senderName || m.chatId.split('@')[0];
+      const label = resolveName(m.chatId, m.senderName);
       const preview = m.textContent || `[${m.messageType}]`;
       if (!existing) {
         map.set(m.chatId, {
@@ -344,22 +386,27 @@ export class LocalStore implements DataStore {
         }
       }
     }
-    // Include synced chats/contacts even before their first message arrives
-    const prefix = `${instanceId}::`;
-    for (const [k, c] of Object.entries(this.db.contacts)) {
-      if (!k.startsWith(prefix) || c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
+    // Append synced contacts with 0 messages LAST (timestamp 0) so they never bury real WhatsApp chats!
+    for (const c of contactByChat.values()) {
+      if (c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
       map.set(c.chatId, {
         chatId: c.chatId,
         name: c.name || c.chatId.split('@')[0],
         isGroup: c.isGroup,
-        lastMessage: 'No recent messages synced yet',
+        lastMessage: 'Contact · tap to start chat',
         lastDirection: 'incoming',
-        lastTimestampSec: Math.floor(Date.parse(c.updatedAt || new Date().toISOString()) / 1000) || 0,
+        lastTimestampSec: 0,
         messageCount: 0,
       });
     }
     return [...map.values()]
-      .sort((a, b) => b.lastTimestampSec - a.lastTimestampSec)
+      .sort((a, b) => {
+        const aHas = a.messageCount > 0 ? 1 : 0;
+        const bHas = b.messageCount > 0 ? 1 : 0;
+        if (aHas !== bHas) return bHas - aHas;
+        if (a.lastTimestampSec !== b.lastTimestampSec) return b.lastTimestampSec - a.lastTimestampSec;
+        return a.name.localeCompare(b.name);
+      })
       .slice(0, limit);
   }
 
