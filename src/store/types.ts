@@ -71,6 +71,7 @@ export interface DataStore {
   upsertContacts(contacts: WaContactRecord[]): Promise<void>;
   listContacts(instanceId: number): Promise<WaContactRecord[]>;
   getContact(instanceId: number, chatId: string): Promise<WaContactRecord | null>;
+  mergeChatAlias(instanceId: number, fromLid: string, toPn: string): Promise<number>;
 
   // Calls Journal
   upsertCall(call: Omit<WaCallRecord, 'id' | 'createdAt'>): Promise<WaCallRecord>;

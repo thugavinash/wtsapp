@@ -296,8 +296,16 @@ export class LocalStore implements DataStore {
   }
 
   async getChatHistory(instanceId: number, chatId: string, count = 50): Promise<WaMessageRecord[]> {
+    const aliases = new Set<string>([chatId]);
+    const prefix = `${instanceId}::`;
+    for (const [k, c] of Object.entries(this.db.contacts)) {
+      if (!k.startsWith(prefix)) continue;
+      const cLid = c.lid ? jidToChatId(c.lid) : '';
+      if (c.chatId === chatId && cLid) aliases.add(cLid);
+      if (cLid && cLid === chatId && c.chatId) aliases.add(c.chatId);
+    }
     return this.db.messages
-      .filter((m) => m.instanceId === instanceId && m.chatId === chatId)
+      .filter((m) => m.instanceId === instanceId && aliases.has(m.chatId))
       .sort((a, b) => b.timestampSec - a.timestampSec)
       .slice(0, Math.min(200, Math.max(1, count)))
       .map((m) => ({ ...m }));
@@ -351,11 +359,17 @@ export class LocalStore implements DataStore {
     const prefix = `${instanceId}::`;
     const contactByChat = new Map<string, WaContactRecord>();
     const contactByLid = new Map<string, WaContactRecord>();
+    const lidToPn = new Map<string, string>();
     for (const [k, c] of Object.entries(this.db.contacts)) {
       if (!k.startsWith(prefix)) continue;
       contactByChat.set(c.chatId, c);
-      if (c.lid) contactByLid.set(jidToChatId(c.lid), c);
+      if (c.lid) {
+        const lidNorm = jidToChatId(c.lid);
+        contactByLid.set(lidNorm, c);
+        if (c.chatId.endsWith('@c.us')) lidToPn.set(lidNorm, c.chatId);
+      }
     }
+    const canonicalize = (id: string) => (id.endsWith('@lid') ? lidToPn.get(id) || id : id);
     const resolveName = (chatId: string, fallback?: string | null) => {
       const byChat = contactByChat.get(chatId);
       if (byChat?.name) return byChat.name;
@@ -370,14 +384,15 @@ export class LocalStore implements DataStore {
 
     for (const m of this.db.messages) {
       if (m.instanceId !== instanceId || m.chatId === 'status@broadcast') continue;
-      const existing = map.get(m.chatId);
-      const label = resolveName(m.chatId, m.senderName);
+      const cid = canonicalize(m.chatId);
+      const existing = map.get(cid);
+      const label = resolveName(cid, m.senderName);
       const preview = m.textContent || `[${m.messageType}]`;
       if (!existing) {
-        map.set(m.chatId, {
-          chatId: m.chatId,
+        map.set(cid, {
+          chatId: cid,
           name: label,
-          isGroup: m.chatId.endsWith('@g.us'),
+          isGroup: cid.endsWith('@g.us'),
           lastMessage: preview,
           lastDirection: m.direction,
           lastTimestampSec: m.timestampSec,
@@ -392,12 +407,14 @@ export class LocalStore implements DataStore {
         }
       }
     }
-    // Append synced contacts with 0 messages LAST (timestamp 0) so they never bury real WhatsApp chats!
+    // Append synced contacts with 0 messages LAST (timestamp 0), skipping @lid rows already mapped to @c.us
     for (const c of contactByChat.values()) {
-      if (c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
-      map.set(c.chatId, {
-        chatId: c.chatId,
-        name: c.name || c.chatId.split('@')[0],
+      if (c.chatId === 'status@broadcast') continue;
+      const cid = canonicalize(c.chatId);
+      if (map.has(cid)) continue;
+      map.set(cid, {
+        chatId: cid,
+        name: resolveName(cid, c.name),
         isGroup: c.isGroup,
         lastMessage: 'Contact · tap to start chat',
         lastDirection: 'incoming',
@@ -440,6 +457,36 @@ export class LocalStore implements DataStore {
 
   async getContact(instanceId: number, chatId: string): Promise<WaContactRecord | null> {
     return this.db.contacts[`${instanceId}::${chatId}`] ?? null;
+  }
+
+  async mergeChatAlias(instanceId: number, fromLid: string, toPn: string): Promise<number> {
+    if (!fromLid || !toPn || fromLid === toPn) return 0;
+    let updated = 0;
+    for (const m of this.db.messages) {
+      if (m.instanceId === instanceId && m.chatId === fromLid) {
+        m.chatId = toPn;
+        updated++;
+      }
+    }
+    // Preserve any contact name stored on the old @lid row before removing the duplicate contact entry
+    const oldKey = `${instanceId}::${fromLid}`;
+    const newKey = `${instanceId}::${toPn}`;
+    const oldC = this.db.contacts[oldKey];
+    const newC = this.db.contacts[newKey];
+    if (oldC || newC) {
+      this.db.contacts[newKey] = {
+        instanceId,
+        chatId: toPn,
+        name: newC?.name || oldC?.name || null,
+        lid: fromLid,
+        isGroup: false,
+        updatedAt: new Date().toISOString(),
+      };
+      if (oldC) delete this.db.contacts[oldKey];
+      updated++;
+    }
+    if (updated > 0) this.scheduleSave();
+    return updated;
   }
 
   // ---- Calls Journal ----

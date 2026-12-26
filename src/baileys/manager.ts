@@ -394,6 +394,50 @@ export class BaileysManager {
     return jidToChatId(rawJid);
   }
 
+  private async reconcileLidAliases(instanceId: number, sock: WASocket): Promise<void> {
+    try {
+      const [contacts, recent] = await Promise.all([
+        this.store.listContacts(instanceId),
+        this.store.listRecentMessages(instanceId, undefined, undefined, 1000),
+      ]);
+      const lidIds = new Set<string>();
+      for (const c of contacts) {
+        if (c.chatId.endsWith('@lid')) lidIds.add(c.chatId);
+        if (c.lid && c.lid.endsWith('@lid')) lidIds.add(c.lid);
+      }
+      for (const m of recent) {
+        if (m.chatId.endsWith('@lid')) lidIds.add(m.chatId);
+      }
+
+      let merged = 0;
+      for (const lid of lidIds) {
+        // First check if a contact row already links this LID to a @c.us phone number
+        const existingPn = contacts.find((c) => c.lid && jidToChatId(c.lid) === lid && c.chatId.endsWith('@c.us'));
+        let pn = existingPn?.chatId || '';
+        if (!pn) {
+          const resolved = await sock.signalRepository?.lidMapping?.getPNForLID?.(lid).catch(() => null);
+          if (resolved && !resolved.endsWith('@lid')) {
+            pn = jidToChatId(resolved);
+          }
+        }
+        if (pn && pn.endsWith('@c.us') && pn !== lid) {
+          merged += await this.store.mergeChatAlias(instanceId, lid, pn).catch(() => 0);
+        }
+      }
+      if (merged > 0) {
+        logger.info({ instanceId, merged }, 'Consolidated duplicate @lid chat rows into real phone numbers');
+        this.webhooks.emitLive({
+          type: 'message',
+          instanceId,
+          tag: 'SYS',
+          summary: `Merged ${merged} duplicate @lid records`,
+        });
+      }
+    } catch (err) {
+      logger.debug({ instanceId, err }, 'LID alias reconciliation skipped');
+    }
+  }
+
   private async _startInstanceInner(instanceId: number): Promise<void> {
     const inst = await this.store.getInstance(instanceId);
     if (!inst) throw new Error(`Instance ${instanceId} not found`);
@@ -486,6 +530,7 @@ export class BaileysManager {
           lastConnectedAt: new Date().toISOString(),
           reason: 'connected',
         });
+        void this.reconcileLidAliases(instanceId, sock);
         this.notifyQrListeners(instanceId, { type: 'alreadyLogged', message: 'authorized' });
       }
 
@@ -562,16 +607,21 @@ export class BaileysManager {
     sock.ev.on('lid-mapping.update', async ({ lid, pn }) => {
       if (!lid || !pn) return;
       try {
+        const lidChat = jidToChatId(lid);
+        const pnChat = jidToChatId(pn);
         await this.store.upsertContacts([
           {
             instanceId,
-            chatId: jidToChatId(pn),
+            chatId: pnChat,
             name: null,
-            lid: jidToChatId(lid),
+            lid: lidChat,
             isGroup: false,
             updatedAt: new Date().toISOString(),
           },
         ]);
+        if (lidChat.endsWith('@lid') && pnChat.endsWith('@c.us')) {
+          await this.store.mergeChatAlias(instanceId, lidChat, pnChat).catch(() => {});
+        }
       } catch {
         // ignore mapping persist errors
       }

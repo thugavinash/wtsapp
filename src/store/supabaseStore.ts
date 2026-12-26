@@ -341,11 +341,18 @@ export class SupabaseStore implements DataStore {
   }
 
   async getChatHistory(instanceId: number, chatId: string, count = 50): Promise<WaMessageRecord[]> {
+    const contacts = await this.listContacts(instanceId);
+    const aliases = new Set<string>([chatId]);
+    for (const c of contacts) {
+      const cLid = c.lid ? jidToChatId(c.lid) : '';
+      if (c.chatId === chatId && cLid) aliases.add(cLid);
+      if (cLid && cLid === chatId && c.chatId) aliases.add(c.chatId);
+    }
     const { data, error } = await this.client
       .from('wa_messages')
       .select('*')
       .eq('instance_id', instanceId)
-      .eq('chat_id', chatId)
+      .in('chat_id', [...aliases])
       .order('timestamp_sec', { ascending: false })
       .limit(Math.min(200, Math.max(1, count)));
     if (error) throw new Error(error.message);
@@ -390,9 +397,15 @@ export class SupabaseStore implements DataStore {
     const contacts = await this.listContacts(instanceId);
     const contactMap = new Map(contacts.map((c) => [c.chatId, c]));
     const contactByLid = new Map<string, WaContactRecord>();
+    const lidToPn = new Map<string, string>();
     for (const c of contacts) {
-      if (c.lid) contactByLid.set(jidToChatId(c.lid), c);
+      if (c.lid) {
+        const lidNorm = jidToChatId(c.lid);
+        contactByLid.set(lidNorm, c);
+        if (c.chatId.endsWith('@c.us')) lidToPn.set(lidNorm, c.chatId);
+      }
     }
+    const canonicalize = (id: string) => (id.endsWith('@lid') ? lidToPn.get(id) || id : id);
     const resolveName = (chatId: string, fallback?: string | null) => {
       const byChat = contactMap.get(chatId);
       if (byChat?.name) return byChat.name;
@@ -420,12 +433,13 @@ export class SupabaseStore implements DataStore {
     >();
     for (const m of recent) {
       if (m.chatId === 'status@broadcast') continue;
-      const existing = map.get(m.chatId);
+      const cid = canonicalize(m.chatId);
+      const existing = map.get(cid);
       if (!existing) {
-        map.set(m.chatId, {
-          chatId: m.chatId,
-          name: resolveName(m.chatId, m.senderName),
-          isGroup: m.chatId.endsWith('@g.us'),
+        map.set(cid, {
+          chatId: cid,
+          name: resolveName(cid, m.senderName),
+          isGroup: cid.endsWith('@g.us'),
           lastMessage: m.textContent || `[${m.messageType}]`,
           lastDirection: m.direction,
           lastTimestampSec: m.timestampSec,
@@ -433,14 +447,21 @@ export class SupabaseStore implements DataStore {
         });
       } else {
         existing.messageCount++;
+        if (m.timestampSec >= existing.lastTimestampSec) {
+          existing.lastTimestampSec = m.timestampSec;
+          existing.lastMessage = m.textContent || `[${m.messageType}]`;
+          existing.lastDirection = m.direction;
+        }
       }
     }
-    // Append synced contacts with 0 messages LAST (timestamp 0) so they never bury real WhatsApp chats!
+    // Append synced contacts with 0 messages LAST (timestamp 0), skipping @lid rows already mapped to @c.us
     for (const c of contacts) {
-      if (c.chatId === 'status@broadcast' || map.has(c.chatId)) continue;
-      map.set(c.chatId, {
-        chatId: c.chatId,
-        name: c.name || c.chatId.split('@')[0],
+      if (c.chatId === 'status@broadcast') continue;
+      const cid = canonicalize(c.chatId);
+      if (map.has(cid)) continue;
+      map.set(cid, {
+        chatId: cid,
+        name: resolveName(cid, c.name),
         isGroup: c.isGroup,
         lastMessage: 'Contact · tap to start chat',
         lastDirection: 'incoming',
@@ -510,6 +531,41 @@ export class SupabaseStore implements DataStore {
       isGroup: Boolean(data.is_group),
       updatedAt: String(data.updated_at),
     };
+  }
+
+  async mergeChatAlias(instanceId: number, fromLid: string, toPn: string): Promise<number> {
+    if (!fromLid || !toPn || fromLid === toPn) return 0;
+    const { data: msgRows, error: msgErr } = await this.client
+      .from('wa_messages')
+      .update({ chat_id: toPn })
+      .eq('instance_id', instanceId)
+      .eq('chat_id', fromLid)
+      .select('id');
+    if (msgErr) throw new Error(msgErr.message);
+
+    const [oldC, newC] = await Promise.all([
+      this.getContact(instanceId, fromLid),
+      this.getContact(instanceId, toPn),
+    ]);
+    await this.client.from('wa_contacts').upsert(
+      {
+        instance_id: instanceId,
+        chat_id: toPn,
+        name: newC?.name || oldC?.name || null,
+        lid: fromLid,
+        is_group: false,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'instance_id,chat_id' }
+    );
+    if (oldC) {
+      await this.client
+        .from('wa_contacts')
+        .delete()
+        .eq('instance_id', instanceId)
+        .eq('chat_id', fromLid);
+    }
+    return (msgRows || []).length + (oldC ? 1 : 0);
   }
 
   // ---- Calls Journal ----

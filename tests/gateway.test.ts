@@ -666,4 +666,57 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     }
     assert.equal(lastStatus, 429);
   });
+
+  it('merges duplicate @lid and @c.us chats and history into one unified conversation', async () => {
+    const inst = await store.createInstance({ name: 'LID Merge Bot', apiToken: 'pb_lid_tok' });
+    await store.upsertContacts([
+      {
+        instanceId: inst.id,
+        chatId: '916305915925@c.us',
+        name: 'Avinash',
+        lid: '16192479723771@lid',
+        isGroup: false,
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await store.upsertMessages([
+      {
+        instanceId: inst.id,
+        messageId: 'LID_MSG_1',
+        chatId: '16192479723771@lid',
+        direction: 'incoming',
+        textContent: 'Hi',
+        messageType: 'textMessage',
+        status: 'received',
+        timestampSec: 1700000100,
+      },
+      {
+        instanceId: inst.id,
+        messageId: 'PN_MSG_2',
+        chatId: '916305915925@c.us',
+        direction: 'outgoing',
+        textContent: 'hii',
+        messageType: 'textMessage',
+        status: 'read',
+        timestampSec: 1700000200,
+      },
+    ]);
+
+    // Before DB merge: listChatSummaries & getChatHistory MUST already unify both rows!
+    const summaries = await store.listChatSummaries(inst.id, 50);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].chatId, '916305915925@c.us');
+    assert.equal(summaries[0].name, 'Avinash');
+    assert.equal(summaries[0].messageCount, 2);
+    assert.equal(summaries[0].lastMessage, 'hii');
+
+    const hist = await store.getChatHistory(inst.id, '916305915925@c.us', 50);
+    assert.equal(hist.length, 2);
+
+    // After mergeChatAlias: old @lid message row is rewritten cleanly to @c.us
+    const moved = await store.mergeChatAlias(inst.id, '16192479723771@lid', '916305915925@c.us');
+    assert.ok(moved >= 1);
+    const m1 = await store.getMessage(inst.id, 'LID_MSG_1');
+    assert.equal(m1?.chatId, '916305915925@c.us');
+  });
 });
