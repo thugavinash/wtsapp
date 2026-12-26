@@ -354,6 +354,7 @@ export class LocalStore implements DataStore {
         lastDirection: 'incoming' | 'outgoing';
         lastTimestampSec: number;
         messageCount: number;
+        fallbackName?: string | null;
       }
     >();
     const prefix = `${instanceId}::`;
@@ -373,6 +374,10 @@ export class LocalStore implements DataStore {
     const resolveName = (chatId: string, fallback?: string | null) => {
       const byChat = contactByChat.get(chatId);
       if (byChat?.name) return byChat.name;
+      if (byChat?.lid) {
+        const oldLidContact = contactByChat.get(jidToChatId(byChat.lid));
+        if (oldLidContact?.name) return oldLidContact.name;
+      }
       const byLid = contactByLid.get(chatId);
       if (byLid?.name) return byLid.name;
       if (fallback) return fallback;
@@ -385,27 +390,33 @@ export class LocalStore implements DataStore {
     for (const m of this.db.messages) {
       if (m.instanceId !== instanceId || m.chatId === 'status@broadcast') continue;
       const cid = canonicalize(m.chatId);
+      const incomingName = !cid.endsWith('@g.us') && m.direction === 'incoming' ? m.senderName : null;
       const existing = map.get(cid);
-      const label = resolveName(cid, m.senderName);
       const preview = m.textContent || `[${m.messageType}]`;
       if (!existing) {
         map.set(cid, {
           chatId: cid,
-          name: label,
+          name: '',
           isGroup: cid.endsWith('@g.us'),
           lastMessage: preview,
           lastDirection: m.direction,
           lastTimestampSec: m.timestampSec,
           messageCount: 1,
+          fallbackName: incomingName,
         });
       } else {
         existing.messageCount++;
+        if (incomingName && !existing.fallbackName) existing.fallbackName = incomingName;
         if (m.timestampSec >= existing.lastTimestampSec) {
           existing.lastTimestampSec = m.timestampSec;
           existing.lastMessage = preview;
           existing.lastDirection = m.direction;
         }
       }
+    }
+    for (const entry of map.values()) {
+      entry.name = resolveName(entry.chatId, entry.fallbackName);
+      delete entry.fallbackName;
     }
     // Append synced contacts with 0 messages LAST (timestamp 0), skipping @lid rows already mapped to @c.us
     for (const c of contactByChat.values()) {
@@ -473,7 +484,7 @@ export class LocalStore implements DataStore {
     const newKey = `${instanceId}::${toPn}`;
     const oldC = this.db.contacts[oldKey];
     const newC = this.db.contacts[newKey];
-    if (oldC || newC) {
+    if (oldC || !newC || newC.lid !== fromLid) {
       this.db.contacts[newKey] = {
         instanceId,
         chatId: toPn,
@@ -482,7 +493,9 @@ export class LocalStore implements DataStore {
         isGroup: false,
         updatedAt: new Date().toISOString(),
       };
-      if (oldC) delete this.db.contacts[oldKey];
+    }
+    if (oldC) {
+      delete this.db.contacts[oldKey];
       updated++;
     }
     if (updated > 0) this.scheduleSave();

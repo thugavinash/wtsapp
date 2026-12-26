@@ -409,6 +409,10 @@ export class SupabaseStore implements DataStore {
     const resolveName = (chatId: string, fallback?: string | null) => {
       const byChat = contactMap.get(chatId);
       if (byChat?.name) return byChat.name;
+      if (byChat?.lid) {
+        const oldLidContact = contactMap.get(jidToChatId(byChat.lid));
+        if (oldLidContact?.name) return oldLidContact.name;
+      }
       const byLid = contactByLid.get(chatId);
       if (byLid?.name) return byLid.name;
       if (fallback) return fallback;
@@ -429,30 +433,38 @@ export class SupabaseStore implements DataStore {
         lastDirection: 'incoming' | 'outgoing';
         lastTimestampSec: number;
         messageCount: number;
+        fallbackName?: string | null;
       }
     >();
     for (const m of recent) {
       if (m.chatId === 'status@broadcast') continue;
       const cid = canonicalize(m.chatId);
+      const incomingName = !cid.endsWith('@g.us') && m.direction === 'incoming' ? m.senderName : null;
       const existing = map.get(cid);
       if (!existing) {
         map.set(cid, {
           chatId: cid,
-          name: resolveName(cid, m.senderName),
+          name: '',
           isGroup: cid.endsWith('@g.us'),
           lastMessage: m.textContent || `[${m.messageType}]`,
           lastDirection: m.direction,
           lastTimestampSec: m.timestampSec,
           messageCount: 1,
+          fallbackName: incomingName,
         });
       } else {
         existing.messageCount++;
+        if (incomingName && !existing.fallbackName) existing.fallbackName = incomingName;
         if (m.timestampSec >= existing.lastTimestampSec) {
           existing.lastTimestampSec = m.timestampSec;
           existing.lastMessage = m.textContent || `[${m.messageType}]`;
           existing.lastDirection = m.direction;
         }
       }
+    }
+    for (const entry of map.values()) {
+      entry.name = resolveName(entry.chatId, entry.fallbackName);
+      delete entry.fallbackName;
     }
     // Append synced contacts with 0 messages LAST (timestamp 0), skipping @lid rows already mapped to @c.us
     for (const c of contacts) {
@@ -486,19 +498,31 @@ export class SupabaseStore implements DataStore {
     const instanceId = contacts[0].instanceId;
     const existing = await this.listContacts(instanceId);
     const prevMap = new Map(existing.map((e) => [e.chatId, e]));
-    const rows = contacts.map((c) => {
+    // Deduplicate within the batch so Postgres ON CONFLICT never throws
+    // "command cannot affect row a second time" and drops all 300 contacts!
+    const merged = new Map<
+      string,
+      { instance_id: number; chat_id: string; name: string | null; lid: string | null; is_group: boolean; updated_at: string }
+    >();
+    for (const c of contacts) {
       const prev = prevMap.get(c.chatId);
-      return {
+      const cur = merged.get(c.chatId);
+      merged.set(c.chatId, {
         instance_id: c.instanceId,
         chat_id: c.chatId,
-        name: c.name || prev?.name || null,
-        lid: c.lid || prev?.lid || null,
-        is_group: c.isGroup,
+        name: c.name || cur?.name || prev?.name || null,
+        lid: c.lid || cur?.lid || prev?.lid || null,
+        is_group: c.isGroup || Boolean(cur?.is_group),
         updated_at: c.updatedAt,
-      };
-    });
-    const { error } = await this.client.from('wa_contacts').upsert(rows, { onConflict: 'instance_id,chat_id' });
-    if (error) throw new Error(error.message);
+      });
+    }
+    const rows = [...merged.values()];
+    for (let i = 0; i < rows.length; i += 100) {
+      const { error } = await this.client
+        .from('wa_contacts')
+        .upsert(rows.slice(i, i + 100), { onConflict: 'instance_id,chat_id' });
+      if (error) throw new Error(error.message);
+    }
   }
 
   async listContacts(instanceId: number): Promise<WaContactRecord[]> {
@@ -547,17 +571,20 @@ export class SupabaseStore implements DataStore {
       this.getContact(instanceId, fromLid),
       this.getContact(instanceId, toPn),
     ]);
-    await this.client.from('wa_contacts').upsert(
-      {
-        instance_id: instanceId,
-        chat_id: toPn,
-        name: newC?.name || oldC?.name || null,
-        lid: fromLid,
-        is_group: false,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'instance_id,chat_id' }
-    );
+    if (oldC || !newC || newC.lid !== fromLid) {
+      const { error: upsertErr } = await this.client.from('wa_contacts').upsert(
+        {
+          instance_id: instanceId,
+          chat_id: toPn,
+          name: newC?.name || oldC?.name || null,
+          lid: fromLid,
+          is_group: false,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'instance_id,chat_id' }
+      );
+      if (upsertErr) throw new Error(upsertErr.message);
+    }
     if (oldC) {
       await this.client
         .from('wa_contacts')

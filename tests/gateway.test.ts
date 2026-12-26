@@ -718,5 +718,42 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     assert.ok(moved >= 1);
     const m1 = await store.getMessage(inst.id, 'LID_MSG_1');
     assert.equal(m1?.chatId, '916305915925@c.us');
+
+    // Multi-contact stress test: 3 people with mixed @lid / @c.us / duplicate contact rows + 1 group + 1 unsaved outgoing chat
+    await store.upsertContacts([
+      { instanceId: inst.id, chatId: '11111111111111@lid', name: 'Priya', isGroup: false, updatedAt: new Date().toISOString() },
+      { instanceId: inst.id, chatId: '919000000001@c.us', name: null, lid: '11111111111111@lid', isGroup: false, updatedAt: new Date().toISOString() },
+      { instanceId: inst.id, chatId: '919000000002@c.us', name: 'Kiran', lid: '22222222222222@lid', isGroup: false, updatedAt: new Date().toISOString() },
+      { instanceId: inst.id, chatId: '120363123456@g.us', name: 'Team Group', isGroup: true, updatedAt: new Date().toISOString() },
+    ]);
+    await store.upsertMessages([
+      { instanceId: inst.id, messageId: 'P_1', chatId: '11111111111111@lid', direction: 'incoming', textContent: 'Old LID msg', messageType: 'textMessage', status: 'received', timestampSec: 1700001000 },
+      { instanceId: inst.id, messageId: 'P_2', chatId: '919000000001@c.us', direction: 'outgoing', senderName: 'My Own Name', textContent: 'New PN reply', messageType: 'textMessage', status: 'sent', timestampSec: 1700001100 },
+      { instanceId: inst.id, messageId: 'K_1', chatId: '22222222222222@lid', direction: 'incoming', textContent: 'Hey from Kiran', messageType: 'textMessage', status: 'received', timestampSec: 1700001200 },
+      { instanceId: inst.id, messageId: 'G_1', chatId: '120363123456@g.us', direction: 'incoming', senderName: 'Random Member', textContent: 'Standup time', messageType: 'textMessage', status: 'received', timestampSec: 1700001300 },
+      { instanceId: inst.id, messageId: 'U_1', chatId: '919000000009@c.us', direction: 'outgoing', senderName: 'My Own Name', textContent: 'Hello stranger', messageType: 'textMessage', status: 'sent', timestampSec: 1700001400 },
+      { instanceId: inst.id, messageId: 'UG_1', chatId: '120363999999@g.us', direction: 'incoming', senderName: 'Random Member', textContent: 'Group ping', messageType: 'textMessage', status: 'received', timestampSec: 1700001500 },
+    ]);
+
+    // Summaries must contain EXACTLY 6 unique chats (Avinash, Priya, Kiran, Team Group, +919000000009, 120363999999) — zero duplicates!
+    const allSums = await store.listChatSummaries(inst.id, 50);
+    assert.equal(allSums.length, 6);
+    const priya = allSums.find((s) => s.chatId === '919000000001@c.us');
+    assert.ok(priya && priya.name === 'Priya' && priya.messageCount === 2 && priya.lastMessage === 'New PN reply');
+    const kiran = allSums.find((s) => s.chatId === '919000000002@c.us');
+    assert.ok(kiran && kiran.name === 'Kiran' && kiran.messageCount === 1);
+    const grp = allSums.find((s) => s.chatId === '120363123456@g.us');
+    assert.ok(grp && grp.isGroup === true && grp.name === 'Team Group');
+    const unsavedOut = allSums.find((s) => s.chatId === '919000000009@c.us');
+    assert.ok(unsavedOut && unsavedOut.name === '+919000000009');
+    const unnamedGrp = allSums.find((s) => s.chatId === '120363999999@g.us');
+    assert.ok(unnamedGrp && unnamedGrp.name === '120363999999');
+
+    // mergeChatAlias must preserve name from old @lid row when new @c.us row had name=null
+    await store.mergeChatAlias(inst.id, '11111111111111@lid', '919000000001@c.us');
+    const priyaAfter = await store.getContact(inst.id, '919000000001@c.us');
+    assert.equal(priyaAfter?.name, 'Priya');
+    assert.equal(await store.getContact(inst.id, '11111111111111@lid'), null);
+    assert.equal((await store.getChatHistory(inst.id, '919000000001@c.us', 50)).length, 2);
   });
 });
