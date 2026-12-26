@@ -256,20 +256,36 @@ export function ChatsView({
     }
   };
 
-  const toggleAuto = async (chatId: string, currentlyPaused: boolean) => {
+  const toggleAuto = async (
+    chatId: string,
+    action: 'pause' | 'resume' | 'allow' | 'removeAllow' | 'block' | 'removeBlock'
+  ) => {
     try {
-      await api.toggleChatAutomation(activeInstance.id, chatId, currentlyPaused ? 'resume' : 'pause');
-      onNotify(currentlyPaused ? `AI resumed for ${chatId}` : `AI paused for ${chatId}`);
+      await api.toggleChatAutomation(activeInstance.id, chatId, action);
+      const labels: Record<typeof action, string> = {
+        pause: `AI paused for ${chatId}`,
+        resume: `AI resumed for ${chatId}`,
+        allow: `AI enabled ONLY for ${chatId}`,
+        removeAllow: `Removed ${chatId} from AI allowlist`,
+        block: `AI blocked for ${chatId}`,
+        removeBlock: `Unblocked AI for ${chatId}`,
+      };
+      onNotify(labels[action]);
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed updating automation');
     }
   };
 
+  const autoMode = activeInstance.settings.automationMode || 'all';
+  const allowList = activeInstance.settings.automationAllowlist || [];
+  const blockList = activeInstance.settings.automationBlocklist || [];
   const activeAuto = activeChatId ? getChatAutoStatus(activeInstance, activeChatId) : null;
   const activeIsPausedExplicitly = activeChatId
     ? (activeInstance.settings.pausedChats || []).includes(activeChatId)
     : false;
+  const activeIsAllowed = activeChatId ? allowList.includes(activeChatId) : false;
+  const activeIsBlocked = activeChatId ? blockList.includes(activeChatId) : false;
   const activeDisplayName =
     activeChatSummary?.name || (activeChatId ? activeChatId.split('@')[0] : 'Select a conversation');
   const isGroupActive = activeChatId.endsWith('@g.us');
@@ -383,25 +399,36 @@ export function ChatsView({
               </div>
             )}
 
-            <div className="flex items-center gap-1">
-              {([
-                { id: 'all', label: 'All' },
-                { id: 'direct', label: 'Direct' },
-                { id: 'groups', label: 'Groups' },
-              ] as const).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setChatFilter(tab.id)}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition ${
-                    chatFilter === tab.id
-                      ? 'bg-[var(--primary-soft)] text-[var(--primary-text)]'
-                      : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1">
+                {([
+                  { id: 'all', label: 'All' },
+                  { id: 'direct', label: 'Direct' },
+                  { id: 'groups', label: 'Groups' },
+                ] as const).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setChatFilter(tab.id)}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                      chatFilter === tab.id
+                        ? 'bg-[var(--primary-soft)] text-[var(--primary-text)]'
+                        : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              {autoMode !== 'all' && (
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                    autoMode === 'allowlist' ? 'badge-info' : 'badge-err'
                   }`}
                 >
-                  {tab.label}
-                </button>
-              ))}
+                  {autoMode === 'allowlist' ? `Only ${allowList.length}` : `Blocked ${blockList.length}`}
+                </span>
+              )}
             </div>
           </div>
 
@@ -464,19 +491,59 @@ export function ChatsView({
                         </div>
                       </div>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void toggleAuto(c.chatId, isExplicitPaused)}
-                      title={isExplicitPaused ? 'Resume AI automation' : 'Pause AI automation'}
-                      aria-label={isExplicitPaused ? `Resume AI for ${c.name}` : `Pause AI for ${c.name}`}
-                      className="btn-secondary flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
-                    >
-                      {isExplicitPaused ? (
-                        <Play className="h-3 w-3 text-[var(--ok-fg)]" />
-                      ) : (
-                        <Pause className="h-3 w-3 text-[var(--warn-fg)]" />
-                      )}
-                    </button>
+                    {autoMode === 'allowlist' ? (() => {
+                      const inAllow = allowList.includes(c.chatId);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => void toggleAuto(c.chatId, inAllow ? 'removeAllow' : 'allow')}
+                          title={inAllow ? 'Remove from AI allowlist' : 'Allow AI ONLY for this chat'}
+                          aria-label={inAllow ? `Remove AI for ${c.name}` : `Allow AI for ${c.name}`}
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
+                            inAllow ? 'badge-ok' : 'btn-secondary'
+                          }`}
+                        >
+                          {inAllow ? (
+                            <Check className="h-3.5 w-3.5" />
+                          ) : (
+                            <Plus className="h-3.5 w-3.5 text-[var(--primary-text)]" />
+                          )}
+                        </button>
+                      );
+                    })() : autoMode === 'blocklist' ? (() => {
+                      const inBlock = blockList.includes(c.chatId);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => void toggleAuto(c.chatId, inBlock ? 'removeBlock' : 'block')}
+                          title={inBlock ? 'Unblock AI for this chat' : 'Block AI for this chat'}
+                          aria-label={inBlock ? `Unblock AI for ${c.name}` : `Block AI for ${c.name}`}
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
+                            inBlock ? 'badge-err' : 'btn-secondary'
+                          }`}
+                        >
+                          {inBlock ? (
+                            <Play className="h-3 w-3 text-[var(--ok-fg)]" />
+                          ) : (
+                            <Pause className="h-3 w-3 text-[var(--warn-fg)]" />
+                          )}
+                        </button>
+                      );
+                    })() : (
+                      <button
+                        type="button"
+                        onClick={() => void toggleAuto(c.chatId, isExplicitPaused ? 'resume' : 'pause')}
+                        title={isExplicitPaused ? 'Resume AI automation' : 'Pause AI automation'}
+                        aria-label={isExplicitPaused ? `Resume AI for ${c.name}` : `Pause AI for ${c.name}`}
+                        className="btn-secondary flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+                      >
+                        {isExplicitPaused ? (
+                          <Play className="h-3 w-3 text-[var(--ok-fg)]" />
+                        ) : (
+                          <Pause className="h-3 w-3 text-[var(--warn-fg)]" />
+                        )}
+                      </button>
+                    )}
                   </div>
                 );
               })
@@ -522,23 +589,61 @@ export function ChatsView({
             </div>
 
             {activeChatId && activeAuto && (
-              <button
-                type="button"
-                onClick={() => void toggleAuto(activeChatId, activeIsPausedExplicitly)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 font-mono text-[11px] font-medium ${
-                  activeIsPausedExplicitly ? 'badge-warn' : activeAuto.cls
-                }`}
-              >
-                {activeIsPausedExplicitly ? (
-                  <>
-                    <Play className="h-3 w-3" /> Resume AI
-                  </>
-                ) : (
-                  <>
-                    <Pause className="h-3 w-3" /> Pause AI
-                  </>
-                )}
-              </button>
+              autoMode === 'allowlist' ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleAuto(activeChatId, activeIsAllowed ? 'removeAllow' : 'allow')}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 font-mono text-[11px] font-medium ${
+                    activeIsAllowed ? 'badge-ok' : 'btn-secondary'
+                  }`}
+                >
+                  {activeIsAllowed ? (
+                    <>
+                      <Check className="h-3 w-3" /> AI Allowed
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="h-3 w-3" /> Allow AI
+                    </>
+                  )}
+                </button>
+              ) : autoMode === 'blocklist' ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleAuto(activeChatId, activeIsBlocked ? 'removeBlock' : 'block')}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 font-mono text-[11px] font-medium ${
+                    activeIsBlocked ? 'badge-err' : 'badge-ok'
+                  }`}
+                >
+                  {activeIsBlocked ? (
+                    <>
+                      <Play className="h-3 w-3" /> Unblock AI
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-3 w-3" /> Block AI
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void toggleAuto(activeChatId, activeIsPausedExplicitly ? 'resume' : 'pause')}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 font-mono text-[11px] font-medium ${
+                    activeIsPausedExplicitly ? 'badge-warn' : activeAuto.cls
+                  }`}
+                >
+                  {activeIsPausedExplicitly ? (
+                    <>
+                      <Play className="h-3 w-3" /> Resume AI
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-3 w-3" /> Pause AI
+                    </>
+                  )}
+                </button>
+              )
             )}
           </div>
 

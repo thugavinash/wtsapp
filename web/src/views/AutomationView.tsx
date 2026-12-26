@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Download, RefreshCw, Send, Shield, X } from 'lucide-react';
 import { api } from '../api';
-import type { AuditEvent, AutomationMode, InstanceSettings, WaInstance, WebhookDelivery } from '../types';
+import type { AuditEvent, AutomationMode, ChatSummary, InstanceSettings, WaInstance, WebhookDelivery } from '../types';
 
 const TRIGGERS: Array<{ key: keyof InstanceSettings; label: string; event: string }> = [
   { key: 'incomingWebhook', label: 'Message Received', event: 'incomingMessageReceived' },
@@ -34,6 +34,7 @@ export function AutomationView({
   );
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditEvent[]>([]);
+  const [syncedChats, setSyncedChats] = useState<ChatSummary[]>([]);
   const [pingResult, setPingResult] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [listInput, setListInput] = useState('');
@@ -41,9 +42,11 @@ export function AutomationView({
   useEffect(() => {
     setDraft(activeInstance ? { ...activeInstance.settings } : null);
     setDeliveries([]);
+    setSyncedChats([]);
     setPingResult(null);
     if (activeInstance) {
       void api.listDeliveries(activeInstance.id).then(setDeliveries).catch(() => {});
+      void api.listChats(activeInstance.id).then(setSyncedChats).catch(() => {});
     }
     void api.listAudit(25).then(setAuditLogs).catch(() => {});
   }, [activeInstance?.id]);
@@ -427,6 +430,40 @@ export function AutomationView({
                         ))
                       )}
                     </div>
+
+                    {syncedChats.length > 0 && (
+                      <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5">
+                        <div className="text-[11px] text-[var(--muted)]">
+                          Pick from synced WhatsApp chats (click to toggle):
+                        </div>
+                        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                          {syncedChats.map((c) => {
+                            const selected = items.includes(c.chatId);
+                            return (
+                              <button
+                                key={c.chatId}
+                                type="button"
+                                onClick={() =>
+                                  selected
+                                    ? removeListEntry(field, c.chatId)
+                                    : setDraft({ ...draft, [field]: [...items, c.chatId] })
+                                }
+                                className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                                  selected
+                                    ? mode === 'allowlist'
+                                      ? 'badge-ok'
+                                      : 'badge-err'
+                                    : 'btn-secondary'
+                                }`}
+                              >
+                                {selected ? '✓ ' : '+ '}
+                                {c.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()}
