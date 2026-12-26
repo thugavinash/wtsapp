@@ -211,6 +211,7 @@ export class BaileysManager {
   private cachedWaVersion: [number, number, number] | null = null;
   private cachedWaVersionAt = 0;
   private sentByApiIds = new Map<string, number>();
+  private seenNotifyIds = new Map<string, number>();
   private reconcileTimers = new Map<number, NodeJS.Timeout>();
 
   constructor(store: DataStore, webhooks: WebhookService) {
@@ -362,6 +363,22 @@ export class BaileysManager {
     return Date.now() - ts <= 60_000;
   }
 
+  private markSeenNotify(instanceId: number, msgId: string): boolean {
+    if (!msgId) return true;
+    const now = Date.now();
+    const ttl = 10 * 60 * 1000;
+    const key = `${instanceId}::${msgId}`;
+    const prev = this.seenNotifyIds.get(key);
+    if (prev && now - prev < ttl) return false;
+    this.seenNotifyIds.set(key, now);
+    if (this.seenNotifyIds.size > 1500) {
+      for (const [k, ts] of this.seenNotifyIds) {
+        if (now - ts >= ttl) this.seenNotifyIds.delete(k);
+      }
+    }
+    return true;
+  }
+
   async startInstance(instanceId: number, force = false): Promise<void> {
     const inFlight = this.startingInFlight.get(instanceId);
     if (inFlight && !force) return inFlight;
@@ -493,8 +510,20 @@ export class BaileysManager {
 
     if (session.sock) {
       try {
-        session.sock.ev.removeAllListeners('connection.update');
-        session.sock.ev.removeAllListeners('creds.update');
+        for (const evName of [
+          'connection.update',
+          'creds.update',
+          'lid-mapping.update',
+          'contacts.upsert',
+          'contacts.update',
+          'chats.upsert',
+          'messaging-history.set',
+          'messages.upsert',
+          'messages.update',
+          'call',
+        ] as const) {
+          session.sock.ev.removeAllListeners(evName);
+        }
         session.sock.end(undefined);
       } catch {
         // ignore
@@ -893,12 +922,18 @@ export class BaileysManager {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
+      // Ignore stale/replaced sockets so reconnecting never double-dispatches messages
+      if (this.sessions.get(instanceId)?.sock !== sock) return;
       const current = await this.store.getInstance(instanceId);
       if (!current) return;
 
       for (const m of messages) {
         if (!m.message || !m.key?.remoteJid) continue;
         const msgId = m.key.id || '';
+        // Skip duplicate notify events for the exact same WhatsApp message ID
+        if (type === 'notify' && msgId && !this.markSeenNotify(instanceId, msgId)) {
+          continue;
+        }
         const altJid = (m.key as { remoteJidAlt?: string }).remoteJidAlt;
         const chatId = await this.resolveCanonicalChatId(sock, m.key.remoteJid, altJid);
         // Permanently persist newly discovered @lid <-> @c.us mapping from live messages (both directions)

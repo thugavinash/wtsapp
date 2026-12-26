@@ -516,6 +516,11 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
       senderData: { chatId: '919111222333@c.us' },
       idMessage: 'ALLOW_ME',
     });
+    // Re-emitting the exact same idMessage must be deduplicated (never double-reply!)
+    await webhooks.dispatch(instResumed, 'incomingMessageReceived', {
+      senderData: { chatId: '919111222333@c.us' },
+      idMessage: 'ALLOW_ME',
+    });
     assert.equal(await store.countNotifications(created.id), 1);
 
     // Resume chat -> must ALSO clear active pausedUntil auto-pause timer
