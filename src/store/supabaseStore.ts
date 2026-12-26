@@ -393,11 +393,18 @@ export class SupabaseStore implements DataStore {
     for (const c of contacts) {
       if (c.lid) contactByLid.set(jidToChatId(c.lid), c);
     }
-    const resolveName = (chatId: string, fallback?: string | null) =>
-      contactMap.get(chatId)?.name ||
-      contactByLid.get(chatId)?.name ||
-      fallback ||
-      chatId.split('@')[0];
+    const resolveName = (chatId: string, fallback?: string | null) => {
+      const byChat = contactMap.get(chatId);
+      if (byChat?.name) return byChat.name;
+      const byLid = contactByLid.get(chatId);
+      if (byLid?.name) return byLid.name;
+      if (fallback) return fallback;
+      // Show mapped real phone number instead of opaque @lid if contact mapping exists
+      if (chatId.endsWith('@lid') && byLid?.chatId && byLid.chatId.endsWith('@c.us')) {
+        return `+${byLid.chatId.split('@')[0]}`;
+      }
+      return chatId.endsWith('@c.us') ? `+${chatId.split('@')[0]}` : chatId.split('@')[0];
+    };
 
     const map = new Map<
       string,

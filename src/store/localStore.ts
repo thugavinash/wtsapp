@@ -356,11 +356,17 @@ export class LocalStore implements DataStore {
       contactByChat.set(c.chatId, c);
       if (c.lid) contactByLid.set(jidToChatId(c.lid), c);
     }
-    const resolveName = (chatId: string, fallback?: string | null) =>
-      contactByChat.get(chatId)?.name ||
-      contactByLid.get(chatId)?.name ||
-      fallback ||
-      chatId.split('@')[0];
+    const resolveName = (chatId: string, fallback?: string | null) => {
+      const byChat = contactByChat.get(chatId);
+      if (byChat?.name) return byChat.name;
+      const byLid = contactByLid.get(chatId);
+      if (byLid?.name) return byLid.name;
+      if (fallback) return fallback;
+      if (chatId.endsWith('@lid') && byLid?.chatId && byLid.chatId.endsWith('@c.us')) {
+        return `+${byLid.chatId.split('@')[0]}`;
+      }
+      return chatId.endsWith('@c.us') ? `+${chatId.split('@')[0]}` : chatId.split('@')[0];
+    };
 
     for (const m of this.db.messages) {
       if (m.instanceId !== instanceId || m.chatId === 'status@broadcast') continue;

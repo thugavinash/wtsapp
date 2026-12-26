@@ -375,6 +375,25 @@ export class BaileysManager {
     return task;
   }
 
+  private async resolveCanonicalChatId(
+    sock: WASocket,
+    rawJid: string | null | undefined,
+    altJid?: string | null
+  ): Promise<string> {
+    if (!rawJid) return '';
+    if (rawJid === 'status@broadcast' || rawJid.endsWith('@g.us')) return jidToChatId(rawJid);
+    if (rawJid.endsWith('@lid')) {
+      if (altJid && !altJid.endsWith('@lid')) return jidToChatId(altJid);
+      try {
+        const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(rawJid);
+        if (pn) return jidToChatId(pn);
+      } catch {
+        // fall back to LID when phone number mapping isn't available
+      }
+    }
+    return jidToChatId(rawJid);
+  }
+
   private async _startInstanceInner(instanceId: number): Promise<void> {
     const inst = await this.store.getInstance(instanceId);
     if (!inst) throw new Error(`Instance ${instanceId} not found`);
@@ -540,6 +559,24 @@ export class BaileysManager {
       }
     });
 
+    sock.ev.on('lid-mapping.update', async ({ lid, pn }) => {
+      if (!lid || !pn) return;
+      try {
+        await this.store.upsertContacts([
+          {
+            instanceId,
+            chatId: jidToChatId(pn),
+            name: null,
+            lid: jidToChatId(lid),
+            isGroup: false,
+            updatedAt: new Date().toISOString(),
+          },
+        ]);
+      } catch {
+        // ignore mapping persist errors
+      }
+    });
+
     sock.ev.on('contacts.upsert', async (contacts) => {
       try {
         const now = new Date().toISOString();
@@ -547,13 +584,15 @@ export class BaileysManager {
           contacts
             .filter((c) => Boolean(c.id))
             .map((c) => {
-              const chatId = jidToChatId(c.id);
-              const rec = c as unknown as { name?: string; notify?: string; lid?: string };
+              const rec = c as unknown as { name?: string; notify?: string; lid?: string; phoneNumber?: string };
+              const rawId = c.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : c.id;
+              const chatId = jidToChatId(rawId);
+              const lid = rec.lid ? jidToChatId(rec.lid) : c.id.endsWith('@lid') ? jidToChatId(c.id) : null;
               return {
                 instanceId,
                 chatId,
                 name: rec.name || rec.notify || null,
-                lid: rec.lid || null,
+                lid,
                 isGroup: chatId.endsWith('@g.us'),
                 updatedAt: now,
               };
@@ -605,13 +644,15 @@ export class BaileysManager {
 
         for (const c of (contacts || []).slice(0, 300)) {
           if (!c.id || c.id === 'status@broadcast') continue;
-          const chatId = jidToChatId(c.id);
-          const rec = c as unknown as { name?: string; notify?: string; lid?: string };
+          const rec = c as unknown as { name?: string; notify?: string; lid?: string; phoneNumber?: string };
+          const rawId = c.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : c.id;
+          const chatId = await this.resolveCanonicalChatId(sock, rawId);
+          const lid = rec.lid ? jidToChatId(rec.lid) : c.id.endsWith('@lid') ? jidToChatId(c.id) : null;
           contactBatch.set(chatId, {
             instanceId,
             chatId,
             name: rec.name || rec.notify || null,
-            lid: rec.lid || null,
+            lid,
             isGroup: chatId.endsWith('@g.us'),
             updatedAt: now,
           });
@@ -659,8 +700,7 @@ export class BaileysManager {
         for (const m of recentMsgs) {
           const msgId = m.key.id || '';
           const altJid = (m.key as { remoteJidAlt?: string }).remoteJidAlt;
-          const rawJid = m.key.remoteJid?.endsWith('@lid') && altJid ? altJid : m.key.remoteJid;
-          const chatId = jidToChatId(rawJid);
+          const chatId = await this.resolveCanonicalChatId(sock, m.key.remoteJid, altJid);
           if (!msgId || !chatId || chatId === 'status@broadcast') continue;
           const info = extractMessageInfo(m.message as Record<string, unknown>);
           if (info.typeMessage === 'protocolMessage' || (info.typeMessage === 'unknown' && !info.text)) continue;
@@ -672,7 +712,7 @@ export class BaileysManager {
             messageId: msgId,
             chatId,
             direction: fromMe ? 'outgoing' : 'incoming',
-            senderJid: jidToChatId(m.key.participant || rawJid),
+            senderJid: await this.resolveCanonicalChatId(sock, m.key.participant || m.key.remoteJid, altJid),
             senderName: m.pushName || contactBatch.get(chatId)?.name || null,
             messageType: info.typeMessage,
             textContent: info.text,
@@ -714,9 +754,12 @@ export class BaileysManager {
         if (!m.message || !m.key?.remoteJid) continue;
         const msgId = m.key.id || '';
         const altJid = (m.key as { remoteJidAlt?: string }).remoteJidAlt;
-        const rawJid = m.key.remoteJid.endsWith('@lid') && altJid ? altJid : m.key.remoteJid;
-        const chatId = jidToChatId(rawJid);
-        const senderJid = jidToChatId(m.key.participant || rawJid);
+        const chatId = await this.resolveCanonicalChatId(sock, m.key.remoteJid, altJid);
+        const senderJid = await this.resolveCanonicalChatId(
+          sock,
+          m.key.participant || m.key.remoteJid,
+          (m.key as { participantAlt?: string }).participantAlt || altJid
+        );
         const fromMe = Boolean(m.key.fromMe);
         const info = extractMessageInfo(m.message as Record<string, unknown>);
 
