@@ -382,7 +382,13 @@ export class BaileysManager {
     altJid?: string | null
   ): Promise<string> {
     if (!rawJid) return '';
-    if (rawJid === 'status@broadcast' || rawJid.endsWith('@g.us')) return jidToChatId(rawJid);
+    if (
+      rawJid === 'status@broadcast' ||
+      rawJid.endsWith('@g.us') ||
+      rawJid.endsWith('@newsletter')
+    ) {
+      return jidToChatId(rawJid);
+    }
     if (rawJid.endsWith('@lid')) {
       if (altJid && !altJid.endsWith('@lid')) return jidToChatId(altJid);
       try {
@@ -1019,7 +1025,8 @@ export class BaileysManager {
           !isApiEcho &&
           type === 'notify' &&
           current.settings.autoPauseOnManualReply === 'yes' &&
-          chatId !== 'status@broadcast'
+          chatId !== 'status@broadcast' &&
+          !chatId.endsWith('@newsletter')
         ) {
           const mins = current.settings.autoPauseDurationMinutes || 30;
           const until = Date.now() + mins * 60_000;

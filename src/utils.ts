@@ -14,7 +14,13 @@ export function chatIdToJid(chatId: string): string {
   if (trimmed.endsWith('@c.us')) {
     return `${trimmed.slice(0, -5).replace(/\D/g, '')}@s.whatsapp.net`;
   }
-  if (trimmed.endsWith('@s.whatsapp.net') || trimmed.endsWith('@g.us') || trimmed.endsWith('@lid')) {
+  if (
+    trimmed.endsWith('@s.whatsapp.net') ||
+    trimmed.endsWith('@g.us') ||
+    trimmed.endsWith('@lid') ||
+    trimmed.endsWith('@newsletter') ||
+    trimmed.endsWith('@broadcast')
+  ) {
     return trimmed;
   }
   const digits = trimmed.replace(/\D/g, '');
@@ -360,6 +366,12 @@ export function evaluateAutomationFilter(
   }
   if (!chatId || chatId === 'status@broadcast') {
     return { allowed: true };
+  }
+  if (chatId.endsWith('@newsletter')) {
+    return { allowed: false, reason: 'newsletter_ignored' };
+  }
+  if (chatId.endsWith('@broadcast')) {
+    return { allowed: false, reason: 'broadcast_ignored' };
   }
   if (isWithinQuietHours(settings, new Date(nowMs))) {
     return { allowed: false, reason: 'quiet_hours' };

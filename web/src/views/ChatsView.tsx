@@ -6,6 +6,7 @@ import {
   CheckCheck,
   Clock,
   Download,
+  Megaphone,
   MessageSquare,
   Pause,
   Play,
@@ -18,10 +19,29 @@ import {
 import { api } from '../api';
 import type { ChatMessage, ChatSummary, QueueJob, WaInstance } from '../types';
 
+function isChannelId(chatId: string): boolean {
+  return chatId.endsWith('@newsletter');
+}
+
+function formatCleanPhone(chatId: string): string {
+  const num = chatId.split('@')[0];
+  if (chatId.endsWith('@c.us') && /^91\d{10}$/.test(num)) {
+    return `+91 ${num.slice(2, 7)} ${num.slice(7)}`;
+  }
+  if (chatId.endsWith('@c.us') && /^\d{8,15}$/.test(num)) {
+    return `+${num}`;
+  }
+  return num;
+}
+
 function getChatAutoStatus(inst: WaInstance, chatId: string): {
   label: string;
   cls: string;
+  quiet?: boolean;
 } {
+  if (isChannelId(chatId)) {
+    return { label: 'CHANNEL', cls: 'badge-neutral' };
+  }
   const s = inst.settings;
   if (s.ignoreGroups === 'yes' && chatId.endsWith('@g.us')) {
     return { label: 'GRP OFF', cls: 'badge-neutral' };
@@ -32,16 +52,18 @@ function getChatAutoStatus(inst: WaInstance, chatId: string): {
   const until = s.pausedUntil?.[chatId];
   if (typeof until === 'number' && until > Date.now()) {
     const mins = Math.max(1, Math.ceil((until - Date.now()) / 60_000));
-    return { label: `AUTO ${mins}m`, cls: 'badge-warn' };
+    return { label: `PAUSED ${mins}m`, cls: 'badge-warn' };
   }
   const mode = s.automationMode || 'all';
-  if (mode === 'allowlist' && !(s.automationAllowlist || []).includes(chatId)) {
-    return { label: 'SKIP', cls: 'badge-neutral' };
+  if (mode === 'allowlist') {
+    return (s.automationAllowlist || []).includes(chatId)
+      ? { label: 'AI ON', cls: 'badge-ok' }
+      : { label: 'SKIP', cls: 'badge-neutral', quiet: true };
   }
   if (mode === 'blocklist' && (s.automationBlocklist || []).includes(chatId)) {
     return { label: 'BLOCKED', cls: 'badge-err' };
   }
-  return { label: 'AUTO', cls: 'badge-ok' };
+  return { label: 'AUTO', cls: 'badge-ok', quiet: true };
 }
 
 function formatTime(sec: number): string {
@@ -121,7 +143,13 @@ function ChatAvatar({
   }
   return (
     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--elevated)] text-[11px] font-semibold text-[var(--fg-secondary)]">
-      {isGroup ? <Users className="h-4 w-4 text-[var(--teal-text)]" /> : name.slice(0, 2).toUpperCase()}
+      {isChannelId(chatId) ? (
+        <Megaphone className="h-4 w-4 text-[var(--muted)]" />
+      ) : isGroup ? (
+        <Users className="h-4 w-4 text-[var(--teal-text)]" />
+      ) : (
+        name.slice(0, 2).toUpperCase()
+      )}
     </div>
   );
 }
@@ -146,7 +174,7 @@ export function ChatsView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [queueJobs, setQueueJobs] = useState<QueueJob[]>([]);
   const [search, setSearch] = useState('');
-  const [chatFilter, setChatFilter] = useState<'all' | 'direct' | 'groups' | 'contacts'>('all');
+  const [chatFilter, setChatFilter] = useState<'all' | 'direct' | 'groups' | 'channels' | 'contacts'>('all');
   const [paneTab, setPaneTab] = useState<'chats' | 'queue'>('chats');
   const [showNewChat, setShowNewChat] = useState(false);
   const [newChatId, setNewChatId] = useState('');
@@ -168,7 +196,7 @@ export function ChatsView({
     setChats(c);
     setQueueJobs(q);
     if (m) setMessages(m);
-    const firstActive = c.find((x) => x.messageCount > 0) || c[0];
+    const firstActive = c.find((x) => !isChannelId(x.chatId) && x.messageCount > 0) || c[0];
     if (!currentChat && firstActive && window.innerWidth >= 1024) setActiveChatId(firstActive.chatId);
   }, [activeInstance?.id]);
 
@@ -209,22 +237,30 @@ export function ChatsView({
     }
   }, [messages.length, activeChatId]);
 
-  const realChatCount = useMemo(() => chats.filter((c) => c.messageCount > 0).length, [chats]);
-  const contactOnlyCount = useMemo(() => chats.filter((c) => c.messageCount === 0).length, [chats]);
+  const realChatCount = useMemo(
+    () => chats.filter((c) => !isChannelId(c.chatId) && c.messageCount > 0).length,
+    [chats]
+  );
+  const channelCount = useMemo(() => chats.filter((c) => isChannelId(c.chatId)).length, [chats]);
+  const contactOnlyCount = useMemo(
+    () => chats.filter((c) => !isChannelId(c.chatId) && c.messageCount === 0).length,
+    [chats]
+  );
 
   const filteredChats = useMemo(() => {
     const q = search.trim().toLowerCase();
     return chats.filter((c) => {
+      const isChan = isChannelId(c.chatId);
       if (q) {
-        // Search across both active chats AND saved contacts
         return (
           c.name.toLowerCase().includes(q) ||
           c.chatId.toLowerCase().includes(q) ||
           c.lastMessage.toLowerCase().includes(q)
         );
       }
+      if (chatFilter === 'channels') return isChan;
+      if (isChan) return false;
       if (chatFilter === 'contacts') return c.messageCount === 0;
-      // Main Chats tabs (All / Direct / Groups) show ONLY real conversations with messages!
       if (c.messageCount === 0) return false;
       if (chatFilter === 'direct' && c.isGroup) return false;
       if (chatFilter === 'groups' && !c.isGroup) return false;
@@ -297,8 +333,9 @@ export function ChatsView({
   const activeIsAllowed = activeChatId ? allowList.includes(activeChatId) : false;
   const activeIsBlocked = activeChatId ? blockList.includes(activeChatId) : false;
   const activeDisplayName =
-    activeChatSummary?.name || (activeChatId ? activeChatId.split('@')[0] : 'Select a conversation');
+    activeChatSummary?.name || (activeChatId ? formatCleanPhone(activeChatId) : 'Select a conversation');
   const isGroupActive = activeChatId.endsWith('@g.us');
+  const isChannelActive = isChannelId(activeChatId);
 
   return (
     <div className="space-y-5">
@@ -409,19 +446,20 @@ export function ChatsView({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex flex-wrap items-center gap-1">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-0.5 overflow-x-auto">
                 {([
                   { id: 'all', label: `All (${realChatCount})` },
                   { id: 'direct', label: 'Direct' },
                   { id: 'groups', label: 'Groups' },
+                  ...(channelCount > 0 ? [{ id: 'channels' as const, label: `Channels (${channelCount})` }] : []),
                   { id: 'contacts', label: `Contacts (${contactOnlyCount})` },
-                ] as const).map((tab) => (
+                ] as Array<{ id: 'all' | 'direct' | 'groups' | 'channels' | 'contacts'; label: string }>).map((tab) => (
                   <button
                     key={tab.id}
                     type="button"
                     onClick={() => setChatFilter(tab.id)}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                    className={`shrink-0 rounded px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
                       chatFilter === tab.id
                         ? 'bg-[var(--primary-soft)] text-[var(--primary-text)]'
                         : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
@@ -433,7 +471,7 @@ export function ChatsView({
               </div>
               {autoMode !== 'all' && (
                 <span
-                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                  className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
                     autoMode === 'allowlist' ? 'badge-info' : 'badge-err'
                   }`}
                 >
@@ -465,12 +503,17 @@ export function ChatsView({
             ) : (
               filteredChats.map((c) => {
                 const st = getChatAutoStatus(activeInstance, c.chatId);
+                const isChan = isChannelId(c.chatId);
                 const isExplicitPaused = (activeInstance.settings.pausedChats || []).includes(c.chatId);
                 const selected = c.chatId === activeChatId;
+                const displayName =
+                  c.name.startsWith('+') && c.chatId.endsWith('@c.us')
+                    ? formatCleanPhone(c.chatId)
+                    : c.name;
                 return (
                   <div
                     key={c.chatId}
-                    className={`flex items-center gap-2 border-l-2 px-3 py-2.5 transition ${
+                    className={`group flex items-center gap-2 border-l-2 px-3 py-2.5 transition ${
                       selected
                         ? 'border-[var(--primary)] bg-[var(--primary-soft)]'
                         : 'border-transparent hover:bg-[var(--hover)]'
@@ -484,14 +527,14 @@ export function ChatsView({
                       <ChatAvatar
                         instanceId={activeInstance.id}
                         chatId={c.chatId}
-                        name={c.name}
+                        name={displayName}
                         isGroup={c.isGroup}
                         authorized={Boolean(isAuth)}
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-medium text-[var(--fg)]">
-                            {c.name}
+                          <span className="truncate text-[12.5px] font-medium text-[var(--fg)]">
+                            {displayName}
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-[var(--muted)]">
                             {formatListTime(c.lastTimestampSec)}
@@ -502,22 +545,24 @@ export function ChatsView({
                             {c.messageCount > 0 && c.lastDirection === 'outgoing' ? 'You: ' : ''}
                             {c.lastMessage}
                           </span>
-                          <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] ${st.cls}`}>
-                            {st.label}
-                          </span>
+                          {!st.quiet && !isChan && (
+                            <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] ${st.cls}`}>
+                              {st.label}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </button>
-                    {autoMode === 'allowlist' ? (() => {
+                    {isChan ? null : autoMode === 'allowlist' ? (() => {
                       const inAllow = allowList.includes(c.chatId);
                       return (
                         <button
                           type="button"
                           onClick={() => void toggleAuto(c.chatId, inAllow ? 'removeAllow' : 'allow')}
                           title={inAllow ? 'Remove from AI allowlist' : 'Allow AI ONLY for this chat'}
-                          aria-label={inAllow ? `Remove AI for ${c.name}` : `Allow AI for ${c.name}`}
+                          aria-label={inAllow ? `Remove AI for ${displayName}` : `Allow AI for ${displayName}`}
                           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
-                            inAllow ? 'badge-ok' : 'btn-secondary'
+                            inAllow ? 'badge-ok' : 'btn-secondary opacity-40 group-hover:opacity-100'
                           }`}
                         >
                           {inAllow ? (
@@ -534,9 +579,9 @@ export function ChatsView({
                           type="button"
                           onClick={() => void toggleAuto(c.chatId, inBlock ? 'removeBlock' : 'block')}
                           title={inBlock ? 'Unblock AI for this chat' : 'Block AI for this chat'}
-                          aria-label={inBlock ? `Unblock AI for ${c.name}` : `Block AI for ${c.name}`}
+                          aria-label={inBlock ? `Unblock AI for ${displayName}` : `Block AI for ${displayName}`}
                           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
-                            inBlock ? 'badge-err' : 'btn-secondary'
+                            inBlock ? 'badge-err' : 'btn-secondary opacity-40 group-hover:opacity-100'
                           }`}
                         >
                           {inBlock ? (
@@ -551,8 +596,12 @@ export function ChatsView({
                         type="button"
                         onClick={() => void toggleAuto(c.chatId, isExplicitPaused ? 'resume' : 'pause')}
                         title={isExplicitPaused ? 'Resume AI automation' : 'Pause AI automation'}
-                        aria-label={isExplicitPaused ? `Resume AI for ${c.name}` : `Pause AI for ${c.name}`}
-                        className="btn-secondary flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+                        aria-label={isExplicitPaused ? `Resume AI for ${displayName}` : `Pause AI for ${displayName}`}
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
+                          isExplicitPaused
+                            ? 'badge-warn'
+                            : 'btn-secondary opacity-35 group-hover:opacity-100'
+                        }`}
                       >
                         {isExplicitPaused ? (
                           <Play className="h-3 w-3 text-[var(--ok-fg)]" />
@@ -599,14 +648,22 @@ export function ChatsView({
                 </div>
                 <div className="truncate font-mono text-[10px] text-[var(--muted)]">
                   {activeChatId
-                    ? `${isGroupActive ? 'Group' : 'Direct'} · ${activeChatId}`
+                    ? isChannelActive
+                      ? 'WhatsApp Channel · AI disabled'
+                      : isGroupActive
+                        ? 'Group chat'
+                        : formatCleanPhone(activeChatId)
                     : 'Choose a chat from the sidebar or tap + to message a number'}
                 </div>
               </div>
             </div>
 
             {activeChatId && activeAuto && (
-              autoMode === 'allowlist' ? (
+              isChannelActive ? (
+                <span className="badge-neutral inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[10px]">
+                  <Megaphone className="h-3 w-3" /> Channel · AI Off
+                </span>
+              ) : autoMode === 'allowlist' ? (
                 <button
                   type="button"
                   onClick={() => void toggleAuto(activeChatId, activeIsAllowed ? 'removeAllow' : 'allow')}

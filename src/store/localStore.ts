@@ -433,7 +433,20 @@ export class LocalStore implements DataStore {
         messageCount: 0,
       });
     }
+    const newsletterPrefixes = new Set<string>();
+    for (const c of contactByChat.values()) {
+      if (c.chatId.endsWith('@newsletter')) newsletterPrefixes.add(c.chatId.split('@')[0]);
+    }
+    for (const m of this.db.messages) {
+      if (m.instanceId === instanceId && m.chatId.endsWith('@newsletter')) {
+        newsletterPrefixes.add(m.chatId.split('@')[0]);
+      }
+    }
+    const isBrokenNewsletterPhone = (id: string) =>
+      id.endsWith('@c.us') && newsletterPrefixes.has(id.split('@')[0]);
+
     return [...map.values()]
+      .filter((item) => !isBrokenNewsletterPhone(item.chatId))
       .sort((a, b) => {
         const aHas = a.messageCount > 0 ? 1 : 0;
         const bHas = b.messageCount > 0 ? 1 : 0;

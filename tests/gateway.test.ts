@@ -90,6 +90,18 @@ describe('Core utilities & security', () => {
     assert.equal(evaluateAutomationFilter(paused, '919876543210@c.us', 'incomingMessageReceived').reason, 'chat_paused');
     // system state events are never filtered
     assert.equal(evaluateAutomationFilter(paused, undefined, 'stateInstanceChanged').allowed, true);
+    assert.equal(
+      chatIdToJid('120363302448066246@newsletter'),
+      '120363302448066246@newsletter'
+    );
+    assert.deepEqual(
+      evaluateAutomationFilter(DEFAULT_INSTANCE_SETTINGS, '120363302448066246@newsletter', 'incomingMessageReceived'),
+      { allowed: false, reason: 'newsletter_ignored' }
+    );
+    assert.deepEqual(
+      evaluateAutomationFilter(DEFAULT_INSTANCE_SETTINGS, '919999999999@broadcast', 'incomingMessageReceived'),
+      { allowed: false, reason: 'broadcast_ignored' }
+    );
   });
 });
 
@@ -755,5 +767,16 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     assert.equal(priyaAfter?.name, 'Priya');
     assert.equal(await store.getContact(inst.id, '11111111111111@lid'), null);
     assert.equal((await store.getChatHistory(inst.id, '919000000001@c.us', 50)).length, 2);
+
+    // Newsletter channels must hide any legacy broken @c.us phone duplicate with the same numeric prefix
+    await store.upsertContacts([
+      { instanceId: inst.id, chatId: '120363302448066246@newsletter', name: 'Freshershunt', isGroup: false, updatedAt: new Date().toISOString() },
+    ]);
+    await store.upsertMessages([
+      { instanceId: inst.id, messageId: 'NL_DUP', chatId: '120363302448066246@c.us', direction: 'outgoing', textContent: 'Wrong target', messageType: 'textMessage', status: 'sent', timestampSec: 1700001600 },
+    ]);
+    const afterNewsletter = await store.listChatSummaries(inst.id, 50);
+    assert.ok(afterNewsletter.some((s) => s.chatId === '120363302448066246@newsletter'));
+    assert.ok(!afterNewsletter.some((s) => s.chatId === '120363302448066246@c.us'));
   });
 });
