@@ -34,6 +34,12 @@ function formatCleanPhone(chatId: string): string {
   return num;
 }
 
+function isChatPausedNow(inst: WaInstance, chatId: string): boolean {
+  if ((inst.settings.pausedChats || []).includes(chatId)) return true;
+  const until = inst.settings.pausedUntil?.[chatId];
+  return typeof until === 'number' && until > Date.now();
+}
+
 function getChatAutoStatus(inst: WaInstance, chatId: string): {
   label: string;
   cls: string;
@@ -328,7 +334,7 @@ export function ChatsView({
   const blockList = activeInstance.settings.automationBlocklist || [];
   const activeAuto = activeChatId ? getChatAutoStatus(activeInstance, activeChatId) : null;
   const activeIsPausedExplicitly = activeChatId
-    ? (activeInstance.settings.pausedChats || []).includes(activeChatId)
+    ? isChatPausedNow(activeInstance, activeChatId)
     : false;
   const activeIsAllowed = activeChatId ? allowList.includes(activeChatId) : false;
   const activeIsBlocked = activeChatId ? blockList.includes(activeChatId) : false;
@@ -504,7 +510,7 @@ export function ChatsView({
               filteredChats.map((c) => {
                 const st = getChatAutoStatus(activeInstance, c.chatId);
                 const isChan = isChannelId(c.chatId);
-                const isExplicitPaused = (activeInstance.settings.pausedChats || []).includes(c.chatId);
+                const isExplicitPaused = isChatPausedNow(activeInstance, c.chatId);
                 const selected = c.chatId === activeChatId;
                 const displayName =
                   c.name.startsWith('+') && c.chatId.endsWith('@c.us')

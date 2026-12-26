@@ -492,6 +492,7 @@ export function createAdminRouter(deps: {
       const norm = jidToChatId(chatIdToJid(decodeURIComponent(String(req.params.chatId))));
       const action = String(req.body?.action || '');
       const paused = new Set(inst.settings.pausedChats || []);
+      const pausedUntil = { ...(inst.settings.pausedUntil || {}) };
       const allow = new Set(inst.settings.automationAllowlist || []);
       const block = new Set(inst.settings.automationBlocklist || []);
 
@@ -501,10 +502,12 @@ export function createAdminRouter(deps: {
           break;
         case 'resume':
           paused.delete(norm);
+          delete pausedUntil[norm];
           break;
         case 'allow':
           allow.add(norm);
           paused.delete(norm);
+          delete pausedUntil[norm];
           block.delete(norm);
           break;
         case 'removeAllow':
@@ -524,6 +527,7 @@ export function createAdminRouter(deps: {
 
       const next = mergeSettings(inst.settings, {
         pausedChats: [...paused],
+        pausedUntil,
         automationAllowlist: [...allow],
         automationBlocklist: [...block],
       });

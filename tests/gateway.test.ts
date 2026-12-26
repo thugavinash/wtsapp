@@ -517,6 +517,24 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
       idMessage: 'ALLOW_ME',
     });
     assert.equal(await store.countNotifications(created.id), 1);
+
+    // Resume chat -> must ALSO clear active pausedUntil auto-pause timer
+    await store.updateInstanceSettings(
+      created.id,
+      mergeSettings(instResumed.settings, {
+        pausedUntil: { '919111222333@c.us': Date.now() + 30 * 60_000 },
+      })
+    );
+    await fetch(
+      `${baseUrl}/api/instances/${created.id}/chats/${encodeURIComponent('919111222333@c.us')}/automation`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+        body: JSON.stringify({ action: 'resume' }),
+      }
+    );
+    const instAfterAutoResume = await store.getInstance(created.id);
+    assert.equal(instAfterAutoResume?.settings.pausedUntil?.['919111222333@c.us'], undefined);
   });
 
   it('hardens SSRF IPv4/IPv6 checks, HMAC signing, session cookies, quiet hours & auto-pause', () => {
