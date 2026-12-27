@@ -181,6 +181,7 @@ export function ChatsView({
   const [queueJobs, setQueueJobs] = useState<QueueJob[]>([]);
   const [search, setSearch] = useState('');
   const [chatFilter, setChatFilter] = useState<'all' | 'direct' | 'groups' | 'channels' | 'contacts'>('all');
+  const [visibleCount, setVisibleCount] = useState(150);
   const [paneTab, setPaneTab] = useState<'chats' | 'queue'>('chats');
   const [showNewChat, setShowNewChat] = useState(false);
   const [newChatId, setNewChatId] = useState('');
@@ -273,6 +274,11 @@ export function ChatsView({
       return true;
     });
   }, [chats, search, chatFilter]);
+
+  // Reset progressive list window whenever filter or search changes
+  useEffect(() => {
+    setVisibleCount(150);
+  }, [chatFilter, search, activeInstance?.id]);
 
   const activeChatSummary = useMemo(
     () => chats.find((c) => c.chatId === activeChatId) || null,
@@ -507,7 +513,8 @@ export function ChatsView({
                 </p>
               </div>
             ) : (
-              filteredChats.map((c) => {
+              <>
+              {filteredChats.slice(0, visibleCount).map((c) => {
                 const st = getChatAutoStatus(activeInstance, c.chatId);
                 const isChan = isChannelId(c.chatId);
                 const isExplicitPaused = isChatPausedNow(activeInstance, c.chatId);
@@ -618,7 +625,19 @@ export function ChatsView({
                     )}
                   </div>
                 );
-              })
+              })}
+              {filteredChats.length > visibleCount && (
+                <div className="p-3 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCount((n) => n + 200)}
+                    className="btn-secondary w-full rounded-md py-1.5 text-[11px] font-medium"
+                  >
+                    Show more ({filteredChats.length - visibleCount} remaining)
+                  </button>
+                </div>
+              )}
+              </>
             )}
           </div>
         </div>

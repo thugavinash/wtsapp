@@ -789,7 +789,7 @@ export class BaileysManager {
       try {
         const now = new Date().toISOString();
         const rows = [];
-        for (const c of chats.filter((x) => Boolean(x.id) && x.id !== 'status@broadcast').slice(0, 250)) {
+        for (const c of chats.filter((x) => Boolean(x.id) && x.id !== 'status@broadcast').slice(0, 1000)) {
           const rawChatId = c.id!;
           const chatId = await this.resolveCanonicalChatId(sock, rawChatId);
           const lid = rawChatId.endsWith('@lid') ? jidToChatId(rawChatId) : null;
@@ -824,7 +824,7 @@ export class BaileysManager {
         const now = new Date().toISOString();
         const contactBatch = new Map<string, { instanceId: number; chatId: string; name: string | null; lid: string | null; isGroup: boolean; updatedAt: string }>();
 
-        for (const c of (contacts || []).slice(0, 300)) {
+        for (const c of (contacts || []).slice(0, 2500)) {
           if (!c.id || c.id === 'status@broadcast') continue;
           const rec = c as unknown as { name?: string; notify?: string; lid?: string; phoneNumber?: string };
           const rawId = c.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : c.id;
@@ -841,7 +841,7 @@ export class BaileysManager {
           });
         }
 
-        for (const ch of (chats || []).slice(0, 250)) {
+        for (const ch of (chats || []).slice(0, 1000)) {
           if (!ch.id || ch.id === 'status@broadcast') continue;
           const chatId = await this.resolveCanonicalChatId(sock, ch.id);
           const lid = ch.id.endsWith('@lid') ? jidToChatId(ch.id) : null;

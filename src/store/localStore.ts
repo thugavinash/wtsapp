@@ -343,7 +343,7 @@ export class LocalStore implements DataStore {
     ).length;
   }
 
-  async listChatSummaries(instanceId: number, limit = 50) {
+  async listChatSummaries(instanceId: number, limit = 3000) {
     const map = new Map<
       string,
       {
@@ -418,11 +418,14 @@ export class LocalStore implements DataStore {
       entry.name = resolveName(entry.chatId, entry.fallbackName);
       delete entry.fallbackName;
     }
-    // Append synced contacts with 0 messages LAST (timestamp 0), skipping @lid rows already mapped to @c.us
+    // Append synced contacts with 0 messages LAST (timestamp 0), skipping mapped or unnamed @lid noise
     for (const c of contactByChat.values()) {
       if (c.chatId === 'status@broadcast') continue;
       const cid = canonicalize(c.chatId);
       if (map.has(cid)) continue;
+      if (cid.endsWith('@lid') && !c.name && !contactByChat.get(cid)?.name && !contactByLid.get(cid)?.name) {
+        continue;
+      }
       map.set(cid, {
         chatId: cid,
         name: resolveName(cid, c.name),
@@ -444,6 +447,7 @@ export class LocalStore implements DataStore {
     }
     const isBrokenNewsletterPhone = (id: string) =>
       id.endsWith('@c.us') && newsletterPrefixes.has(id.split('@')[0]);
+    const isPhoneOnlyName = (name: string) => /^[+\d\s()-]+$/.test(name.trim());
 
     return [...map.values()]
       .filter((item) => !isBrokenNewsletterPhone(item.chatId))
@@ -452,7 +456,12 @@ export class LocalStore implements DataStore {
         const bHas = b.messageCount > 0 ? 1 : 0;
         if (aHas !== bHas) return bHas - aHas;
         if (a.lastTimestampSec !== b.lastTimestampSec) return b.lastTimestampSec - a.lastTimestampSec;
-        return a.name.localeCompare(b.name);
+        if (aHas === 0) {
+          const aPhone = isPhoneOnlyName(a.name) ? 1 : 0;
+          const bPhone = isPhoneOnlyName(b.name) ? 1 : 0;
+          if (aPhone !== bPhone) return aPhone - bPhone;
+        }
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
       })
       .slice(0, limit);
   }

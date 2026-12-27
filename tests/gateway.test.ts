@@ -841,5 +841,31 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     const afterNewsletter = await store.listChatSummaries(inst.id, 50);
     assert.ok(afterNewsletter.some((s) => s.chatId === '120363302448066246@newsletter'));
     assert.ok(!afterNewsletter.some((s) => s.chatId === '120363302448066246@c.us'));
+
+    // Full A-Z contact list (>400 contacts) must NOT stop at letter C,
+    // must hide unnamed 0-message @lid clutter, and sort named A-Z BEFORE raw phone numbers!
+    const bulkContacts = Array.from({ length: 450 }, (_, idx) => {
+      const ch = String.fromCharCode(65 + (idx % 26));
+      return {
+        instanceId: inst.id,
+        chatId: `919700${String(idx).padStart(6, '0')}@c.us`,
+        name: `${ch} Person ${String(idx).padStart(3, '0')}`,
+        isGroup: false,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    bulkContacts.push(
+      { instanceId: inst.id, chatId: '919999888777@c.us', name: null as unknown as string, isGroup: false, updatedAt: new Date().toISOString() },
+      { instanceId: inst.id, chatId: '88888888888888@lid', name: null as unknown as string, isGroup: false, updatedAt: new Date().toISOString() },
+      { instanceId: inst.id, chatId: '919666555444@c.us', name: 'Zara Final', isGroup: false, updatedAt: new Date().toISOString() }
+    );
+    await store.upsertContacts(bulkContacts);
+    const fullList = await store.listChatSummaries(inst.id, 3000);
+    const zeroMsg = fullList.filter((s) => s.messageCount === 0);
+    assert.ok(zeroMsg.some((s) => s.name === 'Zara Final'));
+    assert.ok(!zeroMsg.some((s) => s.chatId === '88888888888888@lid'));
+    const zaraIdx = zeroMsg.findIndex((s) => s.name === 'Zara Final');
+    const rawPhoneIdx = zeroMsg.findIndex((s) => s.chatId === '919999888777@c.us');
+    assert.ok(zaraIdx !== -1 && rawPhoneIdx !== -1 && zaraIdx < rawPhoneIdx);
   });
 });

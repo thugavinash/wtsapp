@@ -392,7 +392,7 @@ export class SupabaseStore implements DataStore {
     return count || 0;
   }
 
-  async listChatSummaries(instanceId: number, limit = 300) {
+  async listChatSummaries(instanceId: number, limit = 3000) {
     const recent = await this.listRecentMessages(instanceId, undefined, undefined, 1000);
     const contacts = await this.listContacts(instanceId);
     const contactMap = new Map(contacts.map((c) => [c.chatId, c]));
@@ -466,14 +466,19 @@ export class SupabaseStore implements DataStore {
       entry.name = resolveName(entry.chatId, entry.fallbackName);
       delete entry.fallbackName;
     }
-    // Append synced contacts with 0 messages LAST (timestamp 0), skipping @lid rows already mapped to @c.us
+    // Append synced contacts with 0 messages LAST (timestamp 0), skipping mapped or unnamed @lid noise
     for (const c of contacts) {
       if (c.chatId === 'status@broadcast') continue;
       const cid = canonicalize(c.chatId);
       if (map.has(cid)) continue;
+      const resolvedName = resolveName(cid, c.name);
+      // Skip opaque unmapped 0-message @lid rows with no known name (mystery digits clutter)
+      if (cid.endsWith('@lid') && !c.name && !contactMap.get(cid)?.name && !contactByLid.get(cid)?.name) {
+        continue;
+      }
       map.set(cid, {
         chatId: cid,
-        name: resolveName(cid, c.name),
+        name: resolvedName,
         isGroup: c.isGroup,
         lastMessage: 'Contact · tap to start chat',
         lastDirection: 'incoming',
@@ -490,6 +495,7 @@ export class SupabaseStore implements DataStore {
     }
     const isBrokenNewsletterPhone = (id: string) =>
       id.endsWith('@c.us') && newsletterPrefixes.has(id.split('@')[0]);
+    const isPhoneOnlyName = (name: string) => /^[+\d\s()-]+$/.test(name.trim());
 
     return [...map.values()]
       .filter((item) => !isBrokenNewsletterPhone(item.chatId))
@@ -498,7 +504,13 @@ export class SupabaseStore implements DataStore {
         const bHas = b.messageCount > 0 ? 1 : 0;
         if (aHas !== bHas) return bHas - aHas;
         if (a.lastTimestampSec !== b.lastTimestampSec) return b.lastTimestampSec - a.lastTimestampSec;
-        return a.name.localeCompare(b.name);
+        // For 0-message contacts: show saved A-Z names BEFORE raw unsaved phone numbers
+        if (aHas === 0) {
+          const aPhone = isPhoneOnlyName(a.name) ? 1 : 0;
+          const bPhone = isPhoneOnlyName(b.name) ? 1 : 0;
+          if (aPhone !== bPhone) return aPhone - bPhone;
+        }
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
       })
       .slice(0, limit);
   }
@@ -528,25 +540,39 @@ export class SupabaseStore implements DataStore {
       });
     }
     const rows = [...merged.values()];
-    for (let i = 0; i < rows.length; i += 100) {
+    for (let i = 0; i < rows.length; i += 200) {
       const { error } = await this.client
         .from('wa_contacts')
-        .upsert(rows.slice(i, i + 100), { onConflict: 'instance_id,chat_id' });
+        .upsert(rows.slice(i, i + 200), { onConflict: 'instance_id,chat_id' });
       if (error) throw new Error(error.message);
     }
   }
 
   async listContacts(instanceId: number): Promise<WaContactRecord[]> {
-    const { data, error } = await this.client.from('wa_contacts').select('*').eq('instance_id', instanceId);
-    if (error) throw new Error(error.message);
-    return (data || []).map((r) => ({
-      instanceId: Number(r.instance_id),
-      chatId: String(r.chat_id),
-      name: (r.name as string | null) ?? null,
-      lid: (r.lid as string | null) ?? null,
-      isGroup: Boolean(r.is_group),
-      updatedAt: String(r.updated_at),
-    }));
+    // Paginate in 1,000-row chunks so Supabase PostgREST default max-rows never truncates contacts
+    const pageSize = 1000;
+    const all: WaContactRecord[] = [];
+    for (let from = 0; from < 10_000; from += pageSize) {
+      const { data, error } = await this.client
+        .from('wa_contacts')
+        .select('*')
+        .eq('instance_id', instanceId)
+        .range(from, from + pageSize - 1);
+      if (error) throw new Error(error.message);
+      const batch = data || [];
+      for (const r of batch) {
+        all.push({
+          instanceId: Number(r.instance_id),
+          chatId: String(r.chat_id),
+          name: (r.name as string | null) ?? null,
+          lid: (r.lid as string | null) ?? null,
+          isGroup: Boolean(r.is_group),
+          updatedAt: String(r.updated_at),
+        });
+      }
+      if (batch.length < pageSize) break;
+    }
+    return all;
   }
 
   async getContact(instanceId: number, chatId: string): Promise<WaContactRecord | null> {
