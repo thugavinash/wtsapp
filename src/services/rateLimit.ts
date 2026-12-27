@@ -76,6 +76,15 @@ export class BruteForceGuard {
 
   recordFailure(key: string): { locked: boolean; retryAfterSec: number } {
     const now = Date.now();
+    // Prune expired IP records under distributed spray to keep memory flat on Render Free
+    if (this.records.size > 1000) {
+      for (const [k, r] of this.records) {
+        if (r.lockedUntil <= now && now - r.firstAt > this.windowMs) {
+          this.records.delete(k);
+        }
+      }
+      if (this.records.size > 5000) this.records.clear();
+    }
     let rec = this.records.get(key);
     if (!rec || now - rec.firstAt > this.windowMs) {
       rec = { count: 1, firstAt: now, lockedUntil: 0 };

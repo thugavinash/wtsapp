@@ -26,6 +26,14 @@ function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
+function safeDecodeParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function isAuthorizedRequest(req: Request): boolean {
   if (!config.adminApiKey) return !config.isProd;
 
@@ -403,9 +411,18 @@ export function createAdminRouter(deps: {
 
   router.get('/instances/:id/chats/:chatId/messages', async (req, res) => {
     const id = Number(req.params.id);
-    const chatId = jidToChatId(chatIdToJid(decodeURIComponent(String(req.params.chatId))));
-    const history = await store.getChatHistory(id, chatId, 120);
-    res.json(history.reverse());
+    const decoded = safeDecodeParam(String(req.params.chatId));
+    if (!decoded) {
+      res.status(400).json({ error: 'Invalid chatId encoding' });
+      return;
+    }
+    try {
+      const chatId = jidToChatId(chatIdToJid(decoded));
+      const history = await store.getChatHistory(id, chatId, 120);
+      res.json(history.reverse());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid chatId' });
+    }
   });
 
   router.get('/instances/:id/avatar', async (req, res) => {
@@ -424,7 +441,14 @@ export function createAdminRouter(deps: {
         return;
       }
       const urlAvatar = await baileys.getAvatar(id, chatId).catch(() => '');
-      avatarCache.set(key, { url: urlAvatar, expiresAt: Date.now() + 10 * 60_000 });
+      const now = Date.now();
+      if (avatarCache.size > 500) {
+        for (const [k, v] of avatarCache) {
+          if (v.expiresAt <= now) avatarCache.delete(k);
+        }
+        if (avatarCache.size > 1000) avatarCache.clear();
+      }
+      avatarCache.set(key, { url: urlAvatar, expiresAt: now + 10 * 60_000 });
       res.json({ urlAvatar });
     } catch {
       res.json({ urlAvatar: '' });
@@ -455,7 +479,12 @@ export function createAdminRouter(deps: {
   router.post('/instances/:id/chats/:chatId/read', async (req, res) => {
     try {
       const id = Number(req.params.id);
-      const chatId = jidToChatId(chatIdToJid(decodeURIComponent(String(req.params.chatId))));
+      const decoded = safeDecodeParam(String(req.params.chatId));
+      if (!decoded) {
+        res.json({ ok: false });
+        return;
+      }
+      const chatId = jidToChatId(chatIdToJid(decoded));
       await baileys.readChat(id, chatId).catch(() => {});
       res.json({ ok: true });
     } catch {
@@ -489,7 +518,12 @@ export function createAdminRouter(deps: {
         res.status(404).json({ error: 'Instance not found' });
         return;
       }
-      const norm = jidToChatId(chatIdToJid(decodeURIComponent(String(req.params.chatId))));
+      const decoded = safeDecodeParam(String(req.params.chatId));
+      if (!decoded) {
+        res.status(400).json({ error: 'Invalid chatId encoding' });
+        return;
+      }
+      const norm = jidToChatId(chatIdToJid(decoded));
       const action = String(req.body?.action || '');
       const paused = new Set(inst.settings.pausedChats || []);
       const pausedUntil = { ...(inst.settings.pausedUntil || {}) };

@@ -50,7 +50,13 @@ export interface DataStore {
   // Messages Journal
   upsertMessage(msg: Omit<WaMessageRecord, 'id' | 'createdAt'>): Promise<WaMessageRecord>;
   upsertMessages(msgs: Array<Omit<WaMessageRecord, 'id' | 'createdAt'>>): Promise<void>;
-  updateMessageStatus(instanceId: number, messageId: string, status: MessageStatus, textContent?: string): Promise<void>;
+  updateMessageStatus(
+    instanceId: number,
+    messageId: string,
+    status: MessageStatus,
+    textContent?: string,
+    newMessageId?: string
+  ): Promise<void>;
   getMessage(instanceId: number, messageId: string): Promise<WaMessageRecord | null>;
   getChatHistory(instanceId: number, chatId: string, count?: number): Promise<WaMessageRecord[]>;
   listRecentMessages(instanceId: number, direction?: 'incoming' | 'outgoing', minutes?: number, limit?: number): Promise<WaMessageRecord[]>;
@@ -103,6 +109,7 @@ export interface DataStore {
     patch: { status: QueueJobStatus; attempts?: number; lastError?: string | null; scheduledAt?: string }
   ): Promise<void>;
   clearOutgoingQueue(instanceId: number): Promise<number>;
+  resetStuckQueueJobs(): Promise<number>;
 
   // Incoming Polling Notifications Queue
   pushNotification(instanceId: number, webhookType: string, body: Record<string, unknown>): Promise<IncomingNotification>;

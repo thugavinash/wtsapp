@@ -38,9 +38,15 @@ export function AutomationView({
   const [pingResult, setPingResult] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [listInput, setListInput] = useState('');
+  const [dirtyBaseId, setDirtyBaseId] = useState<number | null>(activeInstance?.id ?? null);
+  const [lastSyncedJson, setLastSyncedJson] = useState<string>(
+    activeInstance ? JSON.stringify(activeInstance.settings) : ''
+  );
 
   useEffect(() => {
     setDraft(activeInstance ? { ...activeInstance.settings } : null);
+    setDirtyBaseId(activeInstance?.id ?? null);
+    setLastSyncedJson(activeInstance ? JSON.stringify(activeInstance.settings) : '');
     setDeliveries([]);
     setSyncedChats([]);
     setPingResult(null);
@@ -50,6 +56,19 @@ export function AutomationView({
     }
     void api.listAudit(25).then(setAuditLogs).catch(() => {});
   }, [activeInstance?.id]);
+
+  // Keep draft synced with external setting changes (e.g. Pause/Allow AI toggled in Chats)
+  // whenever the user has NO unsaved local edits in this view.
+  const serverSettingsJson = activeInstance ? JSON.stringify(activeInstance.settings) : '';
+  useEffect(() => {
+    if (!activeInstance || dirtyBaseId !== activeInstance.id) return;
+    if (serverSettingsJson === lastSyncedJson) return;
+    const localChanged = draft ? JSON.stringify(draft) !== lastSyncedJson : false;
+    if (!localChanged) {
+      setDraft({ ...activeInstance.settings });
+      setLastSyncedJson(serverSettingsJson);
+    }
+  }, [serverSettingsJson, lastSyncedJson, dirtyBaseId, activeInstance, draft]);
 
   const downloadN8nWorkflow = () => {
     if (!activeInstance) return;

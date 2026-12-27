@@ -111,8 +111,15 @@ export function createGreenApiMiddleware(deps: GreenApiDeps) {
 
     const instanceId = Number(match[1]);
     const methodName = match[2];
-    const token = decodeURIComponent(match[3]);
-    const extraParam = match[4] ? match[4].split('/').map(decodeURIComponent).join('/') : undefined;
+    let token: string;
+    let extraParam: string | undefined;
+    try {
+      token = decodeURIComponent(match[3]);
+      extraParam = match[4] ? match[4].split('/').map(decodeURIComponent).join('/') : undefined;
+    } catch {
+      res.status(400).json({ error: 'Malformed URL encoding' });
+      return;
+    }
 
     const inst = await store.getInstance(instanceId);
     if (!inst || !safeEqual(inst.apiToken, token)) {
@@ -179,6 +186,9 @@ export function createGreenApiMiddleware(deps: GreenApiDeps) {
           const body = (req.body || {}) as Record<string, unknown>;
           if (typeof body.webhookUrl === 'string' && body.webhookUrl.trim()) {
             assertSafeHttpUrl(body.webhookUrl.trim(), !config.isProd);
+          }
+          if (typeof body.disconnectAlertUrl === 'string' && body.disconnectAlertUrl.trim()) {
+            assertSafeHttpUrl(body.disconnectAlertUrl.trim(), !config.isProd);
           }
           const updatedSettings = mergeSettings(inst.settings, body);
           await store.updateInstanceSettings(instanceId, updatedSettings);

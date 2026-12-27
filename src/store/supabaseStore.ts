@@ -317,10 +317,12 @@ export class SupabaseStore implements DataStore {
     instanceId: number,
     messageId: string,
     status: MessageStatus,
-    textContent?: string
+    textContent?: string,
+    newMessageId?: string
   ): Promise<void> {
     const update: Record<string, unknown> = { status };
     if (textContent !== undefined) update.text_content = textContent;
+    if (newMessageId && newMessageId !== messageId) update.message_id = newMessageId;
     const { error } = await this.client
       .from('wa_messages')
       .update(update)
@@ -380,14 +382,15 @@ export class SupabaseStore implements DataStore {
 
   async countOutgoingSentToday(instanceId: number): Promise<number> {
     const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
+    startOfDay.setUTCHours(0, 0, 0, 0);
+    const startOfTodaySec = Math.floor(startOfDay.getTime() / 1000);
     const { count, error } = await this.client
       .from('wa_messages')
       .select('id', { count: 'exact', head: true })
       .eq('instance_id', instanceId)
       .eq('direction', 'outgoing')
       .neq('status', 'failed')
-      .gte('created_at', startOfDay.toISOString());
+      .gte('timestamp_sec', startOfTodaySec);
     if (error) throw new Error(error.message);
     return count || 0;
   }
@@ -519,10 +522,25 @@ export class SupabaseStore implements DataStore {
   async upsertContacts(contacts: WaContactRecord[]): Promise<void> {
     if (contacts.length === 0) return;
     const instanceId = contacts[0].instanceId;
-    const existing = await this.listContacts(instanceId);
-    const prevMap = new Map(existing.map((e) => [e.chatId, e]));
+    // Fetch ONLY existing rows matching the incoming batch chat_ids (avoids scanning 2,000+ rows per live msg)
+    const uniqueIds = [...new Set(contacts.map((c) => c.chatId))];
+    const prevMap = new Map<string, { name: string | null; lid: string | null }>();
+    for (let i = 0; i < uniqueIds.length; i += 200) {
+      const { data, error } = await this.client
+        .from('wa_contacts')
+        .select('chat_id, name, lid')
+        .eq('instance_id', instanceId)
+        .in('chat_id', uniqueIds.slice(i, i + 200));
+      if (error) throw new Error(error.message);
+      for (const r of data || []) {
+        prevMap.set(String(r.chat_id), {
+          name: (r.name as string | null) ?? null,
+          lid: (r.lid as string | null) ?? null,
+        });
+      }
+    }
     // Deduplicate within the batch so Postgres ON CONFLICT never throws
-    // "command cannot affect row a second time" and drops all 300 contacts!
+    // "command cannot affect row a second time" and drops all contacts!
     const merged = new Map<
       string,
       { instance_id: number; chat_id: string; name: string | null; lid: string | null; is_group: boolean; updated_at: string }
@@ -853,6 +871,16 @@ export class SupabaseStore implements DataStore {
       .update({ status: 'cancelled' })
       .eq('instance_id', instanceId)
       .eq('status', 'pending')
+      .select('id');
+    if (error) throw new Error(error.message);
+    return (data || []).length;
+  }
+
+  async resetStuckQueueJobs(): Promise<number> {
+    const { data, error } = await this.client
+      .from('wa_outgoing_queue')
+      .update({ status: 'pending', last_error: 'Recovered after server restart' })
+      .eq('status', 'processing')
       .select('id');
     if (error) throw new Error(error.message);
     return (data || []).length;

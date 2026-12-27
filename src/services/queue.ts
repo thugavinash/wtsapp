@@ -25,6 +25,10 @@ export class OutgoingQueueService {
 
   start(): void {
     if (this.timer || config.isTest) return;
+    // Recover any queue jobs orphaned in 'processing' if Render restarted mid-send
+    void this.store.resetStuckQueueJobs().then((n) => {
+      if (n > 0) logger.info({ recovered: n }, 'Recovered stuck processing queue jobs');
+    }).catch(() => {});
     this.timer = setInterval(() => {
       void this.drain();
     }, 500);
@@ -115,7 +119,13 @@ export class OutgoingQueueService {
         try {
           const finalId = await this.baileys.executeOutgoingJob(job);
           await this.store.updateQueueJob(job.id, { status: 'sent', lastError: null });
-          await this.store.updateMessageStatus(job.instanceId, job.messageId, 'sent');
+          await this.store.updateMessageStatus(
+            job.instanceId,
+            job.messageId,
+            'sent',
+            undefined,
+            finalId && finalId !== job.messageId ? finalId : undefined
+          );
           this.webhooks.emitLive({
             type: 'message',
             instanceId: job.instanceId,

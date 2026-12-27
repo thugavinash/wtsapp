@@ -277,7 +277,8 @@ export class LocalStore implements DataStore {
     instanceId: number,
     messageId: string,
     status: MessageStatus,
-    textContent?: string
+    textContent?: string,
+    newMessageId?: string
   ): Promise<void> {
     const found = this.db.messages.find(
       (m) => m.instanceId === instanceId && m.messageId === messageId
@@ -285,6 +286,7 @@ export class LocalStore implements DataStore {
     if (!found) return;
     found.status = status;
     if (textContent !== undefined) found.textContent = textContent;
+    if (newMessageId && newMessageId !== messageId) found.messageId = newMessageId;
     this.scheduleSave();
   }
 
@@ -332,14 +334,14 @@ export class LocalStore implements DataStore {
 
   async countOutgoingSentToday(instanceId: number): Promise<number> {
     const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const todayMs = startOfDay.getTime();
+    startOfDay.setUTCHours(0, 0, 0, 0);
+    const todaySec = Math.floor(startOfDay.getTime() / 1000);
     return this.db.messages.filter(
       (m) =>
         m.instanceId === instanceId &&
         m.direction === 'outgoing' &&
         m.status !== 'failed' &&
-        Date.parse(m.createdAt) >= todayMs
+        (m.timestampSec ? m.timestampSec : Math.floor(Date.parse(m.createdAt) / 1000)) >= todaySec
     ).length;
   }
 
@@ -702,6 +704,20 @@ export class LocalStore implements DataStore {
       }
     }
     this.scheduleSave();
+    return count;
+  }
+
+  async resetStuckQueueJobs(): Promise<number> {
+    let count = 0;
+    for (const j of this.db.outgoingQueue) {
+      if (j.status === 'processing') {
+        j.status = 'pending';
+        j.lastError = 'Recovered after server restart';
+        j.updatedAt = new Date().toISOString();
+        count++;
+      }
+    }
+    if (count > 0) this.scheduleSave();
     return count;
   }
 

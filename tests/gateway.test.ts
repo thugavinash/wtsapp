@@ -868,4 +868,63 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     const rawPhoneIdx = zeroMsg.findIndex((s) => s.chatId === '919999888777@c.us');
     assert.ok(zaraIdx !== -1 && rawPhoneIdx !== -1 && zaraIdx < rawPhoneIdx);
   });
+
+  it('rekeys outgoing messageId, recovers stuck processing queue jobs, ignores old history in daily cap, and rejects malformed URL encoding', async () => {
+    const inst = await store.createInstance({
+      name: 'Reliability QA',
+      apiToken: 'pb_rel_qa_token',
+      settings: mergeSettings(DEFAULT_INSTANCE_SETTINGS, {}),
+    });
+
+    // 1) updateMessageStatus rekeys messageId -> finalId
+    await store.upsertMessage({
+      instanceId: inst.id,
+      messageId: 'TEMP_OUT_1',
+      chatId: '919876543210@c.us',
+      direction: 'outgoing',
+      textContent: 'Hello',
+      messageType: 'sendMessage',
+      status: 'queued',
+      timestampSec: Math.floor(Date.now() / 1000),
+    });
+    await store.updateMessageStatus(inst.id, 'TEMP_OUT_1', 'sent', undefined, 'WA_FINAL_99');
+    assert.equal(await store.getMessage(inst.id, 'TEMP_OUT_1'), null);
+    assert.equal((await store.getMessage(inst.id, 'WA_FINAL_99'))?.status, 'sent');
+
+    // 2) countOutgoingSentToday ignores old synced history (timestampSec from last month)
+    const oldTsSec = Math.floor(Date.now() / 1000) - 30 * 86_400;
+    await store.upsertMessage({
+      instanceId: inst.id,
+      messageId: 'OLD_HIST_OUT',
+      chatId: '919876543210@c.us',
+      direction: 'outgoing',
+      textContent: 'Old msg',
+      messageType: 'textMessage',
+      status: 'sent',
+      timestampSec: oldTsSec,
+    });
+    assert.equal(await store.countOutgoingSentToday(inst.id), 1);
+
+    // 3) resetStuckQueueJobs recovers 'processing' -> 'pending'
+    const job = await store.enqueueOutgoing({
+      instanceId: inst.id,
+      jobType: 'sendMessage',
+      chatId: '919876543210@c.us',
+      payload: { chatId: '919876543210@c.us', message: 'hi' },
+      messageId: 'STUCK_1',
+      scheduledAt: new Date().toISOString(),
+    });
+    await store.updateQueueJob(job.id, { status: 'processing', attempts: 1 });
+    assert.equal(await store.resetStuckQueueJobs(), 1);
+    const pending = await store.listPendingQueue(inst.id, 10);
+    assert.ok(pending.some((j) => j.id === job.id));
+
+    // 4) Malformed percent-encoding returns 400 (never 500 URIError)
+    const badRes = await fetch(`${baseUrl}/api/instances/${inst.id}/chats/%ZZ/messages`, {
+      headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
+    });
+    assert.equal(badRes.status, 400);
+    const badGreen = await fetch(`${baseUrl}/waInstance${inst.id}/getStateInstance/%ZZ`);
+    assert.equal(badGreen.status, 400);
+  });
 });
