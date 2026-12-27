@@ -15,6 +15,7 @@ export class OutgoingQueueService {
   private baileys: BaileysManager;
   private webhooks: WebhookService;
   private timer: NodeJS.Timeout | null = null;
+  private wakeTimer: NodeJS.Timeout | null = null;
   private draining = false;
 
   constructor(store: DataStore, baileys: BaileysManager, webhooks: WebhookService) {
@@ -23,21 +24,37 @@ export class OutgoingQueueService {
     this.webhooks = webhooks;
   }
 
+  private scheduleWake(delayMs: number): void {
+    if (config.isTest) return;
+    const clamped = Math.max(25, Math.min(delayMs, 60_000));
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = null;
+      void this.drain();
+    }, clamped);
+  }
+
   start(): void {
     if (this.timer || config.isTest) return;
-    // Recover any queue jobs orphaned in 'processing' if Render restarted mid-send
+    // Recover any queue jobs orphaned in 'processing' if Render restarted mid-send, then drain once
     void this.store.resetStuckQueueJobs().then((n) => {
       if (n > 0) logger.info({ recovered: n }, 'Recovered stuck processing queue jobs');
+      void this.drain();
     }).catch(() => {});
+    // Idle safety poll every 60s (instead of 500ms!) — real sends wake precisely via scheduleWake()
     this.timer = setInterval(() => {
       void this.drain();
-    }, 500);
+    }, 60_000);
   }
 
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.wakeTimer) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = null;
     }
   }
 
@@ -99,11 +116,9 @@ export class OutgoingQueueService {
       meta: `delay ${delayMs}ms`,
     });
 
-    // Attempt immediate flush if due now (non-blocking)
-    if (!config.isTest && nextTs <= now + 50) {
-      setImmediate(() => {
-        void this.drain();
-      });
+    // Wake drain precisely when this job is due (0-25ms latency without 500ms idle polling!)
+    if (!config.isTest) {
+      this.scheduleWake(Math.max(0, nextTs - now) + 25);
     }
 
     return { idMessage: messageId, scheduledAt };
@@ -114,6 +129,7 @@ export class OutgoingQueueService {
     this.draining = true;
     try {
       const due = await this.store.listDueQueueJobs(10);
+      let nextWakeMs: number | null = due.length >= 10 ? 500 : null;
       for (const job of due) {
         await this.store.updateQueueJob(job.id, { status: 'processing', attempts: job.attempts + 1 });
         try {
@@ -145,11 +161,17 @@ export class OutgoingQueueService {
             lastError: msg,
             scheduledAt: exhausted ? undefined : new Date(Date.now() + backoffMs).toISOString(),
           });
+          if (!exhausted) {
+            nextWakeMs = nextWakeMs === null ? backoffMs + 200 : Math.min(nextWakeMs, backoffMs + 200);
+          }
           if (exhausted) {
             await this.store.updateMessageStatus(job.instanceId, job.messageId, 'failed');
           }
           logger.warn({ jobId: job.id, instanceId: job.instanceId, attempts: nextAttempts, err: msg }, 'Queue job failed');
         }
+      }
+      if (nextWakeMs !== null) {
+        this.scheduleWake(nextWakeMs);
       }
     } finally {
       this.draining = false;

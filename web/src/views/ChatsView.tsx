@@ -207,19 +207,30 @@ export function ChatsView({
     if (!currentChat && firstActive && window.innerWidth >= 1024) setActiveChatId(firstActive.chatId);
   }, [activeInstance?.id]);
 
-  // Initial load + fast 2s live polling (also refreshes open thread!)
+  // Initial load + gentle 30s safety poll (paused when tab hidden — SSE handles instant updates!)
   useEffect(() => {
     setChats([]);
     setQueueJobs([]);
     setMessages([]);
     void loadData();
-    const id = window.setInterval(() => void loadData(), 2000);
-    return () => clearInterval(id);
+    const id = window.setInterval(() => {
+      if (!document.hidden) void loadData();
+    }, 30_000);
+    const onVisible = () => {
+      if (!document.hidden) void loadData();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [activeInstance?.id, loadData]);
 
-  // Instant refresh on SSE incoming/outgoing message events
+  // Debounced refresh on SSE incoming/outgoing message events (bursts trigger 1 fetch, not 5)
   useEffect(() => {
-    if (liveMessageSeq > 0) void loadData();
+    if (liveMessageSeq <= 0) return;
+    const t = window.setTimeout(() => void loadData(), 400);
+    return () => clearTimeout(t);
   }, [liveMessageSeq, loadData]);
 
   // Load messages + send read receipt when switching open chat

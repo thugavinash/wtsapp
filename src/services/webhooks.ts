@@ -19,6 +19,8 @@ export class WebhookService {
   private store: DataStore;
   private retryTimer: NodeJS.Timeout | null = null;
   private processingRetries = false;
+  private hasPendingRetries = true; // check once on boot for retries surviving restart
+  private retryCheckUntilMs = 0;
   private recentEvents: LiveEvent[] = [];
   private inFlightDeliveries = new Set<number>();
   private recentDispatchedIds = new Map<string, number>();
@@ -45,9 +47,10 @@ export class WebhookService {
 
   start(): void {
     if (this.retryTimer || config.isTest) return;
+    // Check every 60s (matches retry interval) and skip completely when no retries are pending
     this.retryTimer = setInterval(() => {
       void this.processDueRetries();
-    }, 15_000);
+    }, 60_000);
   }
 
   stop(): void {
@@ -175,6 +178,7 @@ export class WebhookService {
     });
 
     // Fire-and-forget immediate attempt (retries handled by timer)
+    this.hasPendingRetries = true;
     void this.attemptDelivery(delivery.id, instance.settings.webhookUrlToken);
   }
 
@@ -251,6 +255,10 @@ export class WebhookService {
 
         const errMsg = `HTTP ${res.status}`;
         const expired = Date.now() >= Date.parse(rec.expiresAt);
+        if (!expired) {
+          this.hasPendingRetries = true;
+          this.retryCheckUntilMs = Math.max(this.retryCheckUntilMs, Date.now() + config.webhookRetryIntervalMs + 5_000);
+        }
         await this.store.updateWebhookDelivery(rec.id, {
           status: expired ? 'failed' : 'retrying',
           responseCode: res.status,
@@ -271,6 +279,10 @@ export class WebhookService {
         const latencyMs = Date.now() - start;
         const errMsg = err instanceof Error ? err.message : 'Network error';
         const expired = Date.now() >= Date.parse(rec.expiresAt);
+        if (!expired) {
+          this.hasPendingRetries = true;
+          this.retryCheckUntilMs = Math.max(this.retryCheckUntilMs, Date.now() + config.webhookRetryIntervalMs + 5_000);
+        }
         await this.store.updateWebhookDelivery(rec.id, {
           status: expired ? 'failed' : 'retrying',
           responseCode: null,
@@ -389,13 +401,16 @@ export class WebhookService {
   }
 
   async processDueRetries(): Promise<void> {
-    if (this.processingRetries) return;
+    if (this.processingRetries || !this.hasPendingRetries) return;
     this.processingRetries = true;
     try {
       const due = await this.store.listDueWebhookRetries(15);
       for (const rec of due) {
         if (this.inFlightDeliveries.has(rec.id)) continue;
         await this.attemptDelivery(rec.id);
+      }
+      if (due.length === 0 && this.inFlightDeliveries.size === 0 && Date.now() > this.retryCheckUntilMs) {
+        this.hasPendingRetries = false;
       }
     } catch (err) {
       logger.error({ err }, 'Error processing webhook retries');
