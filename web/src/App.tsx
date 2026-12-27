@@ -22,14 +22,45 @@ import { NumbersView } from './views/NumbersView';
 
 const NAV_ITEMS: Array<{ id: ViewId; label: string; short: string; Icon: typeof LayoutGrid }> = [
   { id: 'home', label: 'Home', short: 'Home', Icon: LayoutGrid },
-  { id: 'numbers', label: 'Numbers', short: 'Numbers', Icon: Smartphone },
-  { id: 'automation', label: 'n8n Automation', short: 'n8n', Icon: Webhook },
-  { id: 'api', label: 'API Docs', short: 'API', Icon: Terminal },
   { id: 'chats', label: 'Chats', short: 'Chats', Icon: MessageSquare },
+  { id: 'automation', label: 'Automation', short: 'n8n', Icon: Webhook },
+  { id: 'numbers', label: 'Numbers', short: 'Numbers', Icon: Smartphone },
+  { id: 'api', label: 'API Docs', short: 'API', Icon: Terminal },
 ];
 
+const VALID_VIEWS = new Set<ViewId>(['home', 'numbers', 'automation', 'api', 'chats']);
+
+function readHashView(): ViewId {
+  const h = window.location.hash.replace(/^#\/?/, '').trim() as ViewId;
+  return VALID_VIEWS.has(h) ? h : 'home';
+}
+
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-5">
+      <div className="flex items-end justify-between">
+        <div className="space-y-2">
+          <div className="skeleton h-6 w-36" />
+          <div className="skeleton h-3.5 w-64" />
+        </div>
+        <div className="skeleton h-8 w-28" />
+      </div>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="skeleton h-24" />
+        <div className="skeleton h-24" />
+        <div className="skeleton h-24" />
+        <div className="skeleton h-24" />
+      </div>
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <div className="skeleton h-64 lg:col-span-7" />
+        <div className="skeleton h-64 lg:col-span-5" />
+      </div>
+    </div>
+  );
+}
+
 export function App() {
-  const [view, setView] = useState<ViewId>('home');
+  const [view, setViewState] = useState<ViewId>(() => readHashView());
   const [authNeeded, setAuthNeeded] = useState(false);
   const [requiresKey, setRequiresKey] = useState(false);
   const [adminInput, setAdminInput] = useState('');
@@ -45,6 +76,19 @@ export function App() {
   const [newName, setNewName] = useState('');
   const [newDelay, setNewDelay] = useState(3000);
   const [newWebhook, setNewWebhook] = useState('');
+
+  const setView = useCallback((next: ViewId) => {
+    setViewState(next);
+    if (window.location.hash !== `#${next}`) {
+      window.history.replaceState(null, '', `#${next}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setViewState(readHashView());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -139,7 +183,7 @@ export function App() {
           method: 'POST',
           url: `${base}/waInstance${inst?.id || 1101}/sendMessage/${inst?.apiToken || 'YOUR_TOKEN'}`,
           sendBody: true,
-          jsonBody: '={{ { chatId: "919876543210@c.us", message: $json.text } }}',
+          jsonBody: '={{ { chatId: "919876543210@c.us", message: $json.output } }}',
         },
       },
       null,
@@ -207,29 +251,43 @@ export function App() {
   };
 
   const liveCount = overview?.instances.filter((i) => i.state === 'authorized').length ?? 0;
-  const activeNav = NAV_ITEMS.find((n) => n.id === view) || NAV_ITEMS[0];
 
-  const cmdActions: CmdAction[] = [
-    { label: 'Home', group: 'Navigate', run: () => setView('home') },
-    { label: 'Numbers', group: 'Navigate', run: () => setView('numbers') },
-    { label: 'n8n Automation', group: 'Navigate', run: () => setView('automation') },
-    { label: 'API Docs', group: 'Navigate', run: () => setView('api') },
-    { label: 'Chats', group: 'Navigate', run: () => setView('chats') },
-    { label: 'Add new WhatsApp number', group: 'Action', run: () => setAddOpen(true) },
-    { label: 'Copy n8n HTTP Request JSON', group: 'Action', run: handleCopyN8n },
-  ];
+  const cmdActions: CmdAction[] = useMemo(() => {
+    const base: CmdAction[] = [
+      { label: 'Home Overview', group: 'Navigate', run: () => setView('home') },
+      { label: 'Chats Inbox', group: 'Navigate', run: () => setView('chats') },
+      { label: 'n8n Automation & Chat Filter', group: 'Navigate', run: () => setView('automation') },
+      { label: 'WhatsApp Numbers', group: 'Navigate', run: () => setView('numbers') },
+      { label: 'API Docs & Tester', group: 'Navigate', run: () => setView('api') },
+      { label: 'Add new WhatsApp number', group: 'Action', run: () => setAddOpen(true) },
+      { label: 'Copy n8n HTTP Request JSON', group: 'Action', run: handleCopyN8n },
+    ];
+    if (activeInstance?.settings.webhookUrl) {
+      base.push({ label: 'Send test webhook ping', group: 'Action', run: () => void handleTestPing() });
+    }
+    if (overview && overview.instances.length > 1) {
+      for (const inst of overview.instances) {
+        base.push({
+          label: `Switch to ${inst.name} (#${inst.id})`,
+          group: 'Number',
+          run: () => setSelectedId(inst.id),
+        });
+      }
+    }
+    return base;
+  }, [setView, handleCopyN8n, handleTestPing, activeInstance, overview]);
 
   if (authNeeded) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] p-4">
-        <form onSubmit={handleUnlock} className="panel w-full max-w-sm space-y-4 rounded-lg p-6">
+        <form onSubmit={handleUnlock} className="panel w-full max-w-sm space-y-5 rounded-2xl p-6">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-md border border-[var(--primary-border)] bg-[var(--primary-soft)]">
-              <Lock className="h-4 w-4 text-[var(--primary-text)]" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
+              <Lock className="h-4 w-4" />
             </div>
             <div>
-              <h1 className="text-sm font-semibold text-[var(--fg)]">Sign in to PINGBOX</h1>
-              <p className="text-xs text-[var(--muted)]">Enter your ADMIN_API_KEY to continue.</p>
+              <h1 className="text-base font-semibold tracking-tight text-[var(--fg)]">PINGBOX</h1>
+              <p className="text-xs text-[var(--muted)]">Enter your ADMIN_API_KEY to unlock.</p>
             </div>
           </div>
           <input
@@ -237,136 +295,101 @@ export function App() {
             value={adminInput}
             onChange={(e) => setAdminInput(e.target.value)}
             placeholder="ADMIN_API_KEY"
-            className="input-field w-full rounded-md px-3 py-2 font-mono text-xs"
+            className="input-field w-full rounded-lg px-3.5 py-2.5 font-mono text-xs"
+            autoFocus
           />
           {authError && <div className="text-xs text-[var(--err-fg)]">{authError}</div>}
-          <button type="submit" className="btn-primary w-full rounded-md py-2 text-xs font-medium">
-            Unlock
+          <button type="submit" className="btn-primary w-full rounded-lg py-2.5 text-xs">
+            Unlock Workspace
           </button>
         </form>
       </div>
     );
   }
 
+  const isChats = view === 'chats';
+
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] md:flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-[228px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] md:sticky md:top-0 md:flex md:h-screen">
-        {/* Brand */}
-        <div className="flex h-[52px] items-center gap-2.5 border-b border-[var(--border)] px-4">
+      {/* Slim Desktop Icon Rail (68px — Linear/Raycast craft!) */}
+      <aside className="hidden w-[68px] shrink-0 flex-col items-center justify-between border-r border-[var(--border)] bg-[var(--sidebar)] py-3 md:sticky md:top-0 md:flex md:h-screen">
+        <div className="flex w-full flex-col items-center gap-4">
           <button
             type="button"
             onClick={() => setView('home')}
-            className="flex items-center gap-2.5 text-left"
+            title="PINGBOX Home"
+            aria-label="PINGBOX Home"
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-[var(--accent-fg)] transition hover:bg-[#34d399]"
           >
-            <div className="flex h-6 w-6 items-center justify-center rounded bg-[var(--primary)] text-[var(--primary-fg)]">
-              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M4 12h4l2.5-6 3 12L16 12h4" />
-              </svg>
-            </div>
-            <span className="text-sm font-semibold tracking-tight">PINGBOX</span>
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 12h4l2.5-6 3 12L16 12h4" />
+            </svg>
           </button>
+
+          <nav className="flex w-full flex-col items-center gap-1.5 px-2" aria-label="Primary navigation">
+            {NAV_ITEMS.map(({ id, label, Icon }) => {
+              const active = view === id;
+              const badge =
+                id === 'chats' && overview && overview.stats.pendingQueueCount > 0
+                  ? overview.stats.pendingQueueCount
+                  : null;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setView(id)}
+                  title={label}
+                  aria-label={label}
+                  className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                    active
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'text-[var(--muted)] hover:bg-white/[0.06] hover:text-[var(--fg)]'
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute -left-2 h-5 w-[3px] rounded-r-full bg-[var(--accent)]" />
+                  )}
+                  <Icon className="h-[18px] w-[18px]" />
+                  {badge !== null && (
+                    <span className="absolute right-1 top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[var(--accent)] px-1 font-mono text-[9px] font-bold text-[var(--accent-fg)]">
+                      {badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </div>
 
-        {/* Active Number Switcher */}
-        {overview && overview.instances.length > 0 && (
-          <div className="border-b border-[var(--border)] px-3 py-2.5">
-            <label className="mb-1 block px-1 text-[10px] font-medium uppercase tracking-wider text-[var(--muted)]">
-              Active Number
-            </label>
-            <select
-              value={activeInstance?.id ?? ''}
-              onChange={(e) => setSelectedId(Number(e.target.value))}
-              className="input-field w-full rounded-md px-2 py-1.5 font-mono text-[11px]"
-            >
-              {overview.instances.map((i) => (
-                <option key={i.id} value={i.id}>
-                  {i.name} (#{i.id})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {/* Primary Nav */}
-        <nav className="flex-1 space-y-0.5 p-2" aria-label="Primary navigation">
-          {NAV_ITEMS.map(({ id, label, Icon }) => {
-            const active = view === id;
-            const badge =
-              id === 'numbers' && overview
-                ? overview.instances.length
-                : id === 'chats' && overview && overview.stats.pendingQueueCount > 0
-                ? overview.stats.pendingQueueCount
-                : null;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setView(id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs font-medium transition ${
-                  active
-                    ? 'border-[var(--primary-border)] bg-[var(--primary-soft)] text-[var(--fg)]'
-                    : 'border-transparent text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--fg)]'
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon
-                    className={`h-4 w-4 shrink-0 transition-colors ${
-                      active ? 'text-[var(--primary-text)]' : ''
-                    }`}
-                  />
-                  <span>{label}</span>
-                </span>
-                {badge !== null && (
-                  <span
-                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                      active
-                        ? 'bg-[var(--primary-soft)] text-[var(--primary-text)]'
-                        : 'bg-[var(--bg)] text-[var(--muted)]'
-                    }`}
-                  >
-                    {badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Bottom sidebar utilities */}
-        <div className="space-y-2 border-t border-[var(--border)] p-3">
+        <div className="flex flex-col items-center gap-2">
           <button
             type="button"
             onClick={() => setCmdOpen(true)}
-            className="flex w-full items-center justify-between rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg-secondary)]"
+            title="Search & Commands (Ctrl+K)"
+            aria-label="Search commands"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--muted)] transition hover:bg-white/[0.06] hover:text-[var(--fg)]"
           >
-            <span className="flex items-center gap-2">
-              <Search className="h-3.5 w-3.5" />
-              <span>Search...</span>
-            </span>
-            <kbd className="font-mono text-[10px]">⌘K</kbd>
+            <Search className="h-4 w-4" />
           </button>
-
-          <div className="flex items-center justify-between px-1 font-mono text-[10px] text-[var(--muted)]">
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className={`radar-dot h-1.5 w-1.5 rounded-full ${
-                  liveCount > 0 ? 'bg-[var(--ok-dot)]' : 'bg-[var(--warn-dot)]'
-                }`}
-              />
-              {liveCount}/{overview?.instances.length ?? 0} online
-            </span>
-            <span className="uppercase text-[var(--teal-text)]">{overview?.storageMode || '—'}</span>
+          <div
+            title={`${liveCount}/${overview?.instances.length ?? 0} connected · ${overview?.storageMode || ''}`}
+            className="flex h-8 w-8 items-center justify-center"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                liveCount > 0 ? 'radar-dot bg-[var(--ok-dot)]' : 'bg-[var(--warn-dot)]'
+              }`}
+            />
           </div>
-
           {requiresKey && (
             <button
               type="button"
               onClick={() => void handleSignOut()}
-              className="btn-ghost flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-[var(--muted)] hover:text-[var(--fg)]"
+              title="Sign out"
+              aria-label="Sign out"
+              className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--muted)] transition hover:bg-white/[0.06] hover:text-[var(--err-fg)]"
             >
-              <LogOut className="h-3.5 w-3.5" />
-              <span>Sign out</span>
+              <LogOut className="h-4 w-4" />
             </button>
           )}
         </div>
@@ -374,30 +397,54 @@ export function App() {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top bar */}
-        <header className="top-trace sticky top-0 z-30 flex h-[52px] items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)] px-4 sm:px-6">
+        {/* Single Minimal Top Bar (no triple title repetition!) */}
+        <header className="sticky top-0 z-30 flex h-[52px] items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)]/90 px-4 backdrop-blur-md sm:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
-            {/* Mobile logo */}
             <button
               type="button"
               onClick={() => setView('home')}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--primary)] text-[var(--primary-fg)] md:hidden"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] md:hidden"
               aria-label="Go to Home"
             >
               <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M4 12h4l2.5-6 3 12L16 12h4" />
               </svg>
             </button>
-            <span className="truncate text-xs font-medium text-[var(--fg)]">{activeNav.label}</span>
-            {overview && (
-              <span className="hidden items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-mono text-[10px] text-[var(--muted)] sm:inline-flex">
+            <span className="hidden text-xs font-semibold tracking-tight text-[var(--fg)] sm:inline">
+              PINGBOX
+            </span>
+            <span className="hidden text-[var(--muted)] sm:inline">/</span>
+            {overview && overview.instances.length > 0 ? (
+              <div className="flex min-w-0 items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--card)] py-0.5 pl-2.5 pr-1.5">
                 <span
-                  className={`radar-dot h-1.5 w-1.5 rounded-full ${
-                    liveCount > 0 ? 'bg-[var(--ok-dot)]' : 'bg-[var(--warn-dot)]'
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    activeInstance?.state === 'authorized'
+                      ? 'bg-[var(--ok-dot)]'
+                      : 'bg-[var(--warn-dot)]'
                   }`}
                 />
-                {liveCount} connected
-              </span>
+                {overview.instances.length > 1 ? (
+                  <select
+                    value={activeInstance?.id ?? ''}
+                    onChange={(e) => setSelectedId(Number(e.target.value))}
+                    className="max-w-[150px] truncate bg-transparent pr-1 font-mono text-[11px] text-[var(--fg-secondary)] focus:outline-none"
+                  >
+                    {overview.instances.map((i) => (
+                      <option key={i.id} value={i.id} className="bg-[#101014]">
+                        {i.name} (#{i.id})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="truncate font-mono text-[11px] text-[var(--fg-secondary)]">
+                    {activeInstance?.phoneNumber
+                      ? `+${activeInstance.phoneNumber}`
+                      : `${activeInstance?.name} (#${activeInstance?.id})`}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <span className="font-mono text-[11px] text-[var(--muted)]">No number</span>
             )}
           </div>
 
@@ -405,7 +452,16 @@ export function App() {
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              className="btn-secondary flex h-8 w-8 items-center justify-center rounded-md md:hidden"
+              className="hidden items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg-secondary)] md:inline-flex"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>Search</span>
+              <kbd className="rounded bg-white/[0.06] px-1 font-mono text-[10px]">⌘K</kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg md:hidden"
               aria-label="Search commands"
             >
               <Search className="h-3.5 w-3.5" />
@@ -414,7 +470,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => void handleSignOut()}
-                className="btn-secondary flex h-8 w-8 items-center justify-center rounded-md md:hidden"
+                className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg md:hidden"
                 aria-label="Sign out"
                 title="Sign out"
               >
@@ -424,22 +480,29 @@ export function App() {
             <button
               type="button"
               onClick={() => setAddOpen(true)}
-              className={`btn-primary inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium ${
-                view === 'home' || view === 'numbers' ? 'md:hidden' : ''
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium ${
+                liveCount > 0 ? 'btn-secondary' : 'btn-primary'
               }`}
               aria-label="Add number"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Add Number</span>
+              <span className="hidden sm:inline">Add</span>
             </button>
           </div>
         </header>
 
         {/* Page body */}
-        <main key={view} className="view-enter mx-auto w-full max-w-6xl flex-1 px-4 pb-24 pt-6 sm:px-6 md:pb-12">
+        <main
+          key={view}
+          className={`view-enter mx-auto w-full flex-1 ${
+            isChats
+              ? 'max-w-[1600px] px-0 pb-[60px] pt-0 sm:px-3 sm:pt-3 md:pb-3'
+              : 'max-w-6xl px-4 pb-24 pt-6 sm:px-6 md:pb-12'
+          }`}
+        >
           {loading || !overview ? (
-            <div className="panel rounded-lg p-12 text-center font-mono text-xs text-[var(--muted)]">
-              Loading PINGBOX...
+            <div className={isChats ? 'p-4 sm:p-2' : ''}>
+              <DashboardSkeleton />
             </div>
           ) : view === 'home' ? (
             <HomeView
@@ -477,6 +540,7 @@ export function App() {
           ) : view === 'numbers' ? (
             <NumbersView
               instances={overview.instances}
+              publicBaseUrl={overview.publicBaseUrl}
               onRefresh={() => void loadOverview()}
               onOpenAdd={() => setAddOpen(true)}
               onOpenApi={(id) => {
@@ -512,6 +576,7 @@ export function App() {
               activeInstance={activeInstance}
               liveMessageSeq={msgSeq}
               onSelectInstance={setSelectedId}
+              onOpenAutomation={() => setView('automation')}
               onRefresh={() => void loadOverview()}
               onNotify={notify}
             />
@@ -522,7 +587,7 @@ export function App() {
       {/* Mobile Bottom Nav */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-30 flex items-stretch justify-around border-t border-[var(--border)] bg-[var(--sidebar)] md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 flex items-stretch justify-around border-t border-[var(--border)] bg-[var(--sidebar)]/95 backdrop-blur-md md:hidden"
         style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
       >
         {NAV_ITEMS.map(({ id, short, Icon }) => {
@@ -535,12 +600,14 @@ export function App() {
                 setView(id);
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
-              className={`relative flex min-h-[52px] flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
-                active ? 'text-[var(--primary-text)]' : 'text-[var(--muted)]'
+              className={`relative flex min-h-[54px] flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
+                active ? 'text-[var(--accent-text)]' : 'text-[var(--muted)]'
               }`}
             >
-              {active && <span className="absolute inset-x-3 top-0 h-[2px] bg-[var(--primary)]" />}
-              <Icon className="h-4 w-4 shrink-0" />
+              {active && (
+                <span className="absolute inset-x-4 top-0 h-[2px] rounded-b-full bg-[var(--accent)]" />
+              )}
+              <Icon className="h-[18px] w-[18px] shrink-0" />
               <span className="leading-none">{short}</span>
             </button>
           );
@@ -549,8 +616,8 @@ export function App() {
 
       {/* Toast */}
       {toast && (
-        <div className="panel toast-enter fixed bottom-20 left-1/2 z-50 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-md border-[var(--primary-border)] px-3.5 py-2 text-xs text-[var(--fg)] md:bottom-5 md:left-auto md:right-5 md:translate-x-0">
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary-text)]" />
+        <div className="panel toast-enter fixed bottom-20 left-1/2 z-50 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-lg border-[var(--accent-border)] px-3.5 py-2 text-xs text-[var(--fg)] shadow-2xl md:bottom-5 md:left-auto md:right-5 md:translate-x-0">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" />
           <span className="truncate">{toast}</span>
         </div>
       )}
@@ -560,20 +627,20 @@ export function App() {
       {/* Add Number Modal */}
       {addOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-black/70" onClick={() => setAddOpen(false)} />
+          <div className="fixed inset-0 bg-black/70 backdrop-blur-[2px]" onClick={() => setAddOpen(false)} />
           <form
             role="dialog"
             aria-modal="true"
             aria-label="Add WhatsApp Number"
             onSubmit={handleCreate}
-            className="panel modal-enter relative z-10 w-full max-w-sm space-y-4 rounded-lg p-5"
+            className="panel modal-enter relative z-10 w-full max-w-sm space-y-4 rounded-xl p-5"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-[var(--fg)]">Add WhatsApp Number</h3>
               <button
                 type="button"
                 onClick={() => setAddOpen(false)}
-                className="btn-ghost rounded p-1"
+                className="btn-ghost rounded-lg p-1"
                 aria-label="Close modal"
               >
                 <X className="h-4 w-4" />
@@ -588,7 +655,7 @@ export function App() {
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="e.g. Support Line"
-                  className="input-field w-full rounded-md px-3 py-2 text-xs"
+                  className="input-field w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div>
@@ -600,7 +667,7 @@ export function App() {
                   value={newWebhook}
                   onChange={(e) => setNewWebhook(e.target.value)}
                   placeholder="https://my-n8n.example.com/webhook/wa"
-                  className="input-field w-full rounded-md px-3 py-2 font-mono text-xs"
+                  className="input-field w-full rounded-lg px-3 py-2 font-mono text-xs"
                 />
               </div>
               <div>
@@ -613,7 +680,7 @@ export function App() {
                   step={250}
                   value={newDelay}
                   onChange={(e) => setNewDelay(Number(e.target.value))}
-                  className="input-field w-full rounded-md px-3 py-2 font-mono text-xs"
+                  className="input-field w-full rounded-lg px-3 py-2 font-mono text-xs"
                 />
               </div>
             </div>
@@ -621,13 +688,13 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setAddOpen(false)}
-                className="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                className="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium"
+                className="btn-primary rounded-lg px-3.5 py-1.5 text-xs"
               >
                 Create &amp; Link
               </button>

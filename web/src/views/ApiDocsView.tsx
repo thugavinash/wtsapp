@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Copy, Play } from 'lucide-react';
+import { Copy, Eye, EyeOff, Play, Search, X } from 'lucide-react';
 import type { WaInstance } from '../types';
 
 interface ApiMethodSpec {
@@ -93,9 +93,9 @@ const METHODS: ApiMethodSpec[] = [
 const CATEGORIES = ['All', 'Send', 'Account', 'Chat', 'Group', 'Journal', 'Status', 'Queue', 'Files', 'Contacts', 'Profile', 'Calls', 'Poll', 'Service'];
 
 function verbColor(verb: ApiMethodSpec['verb']): string {
-  if (verb === 'GET') return 'text-[var(--ok-fg)]';
+  if (verb === 'GET') return 'text-[var(--accent-text)]';
   if (verb === 'DELETE') return 'text-[var(--err-fg)]';
-  return 'text-[var(--info-fg)]';
+  return 'text-zinc-300';
 }
 
 export function ApiDocsView({
@@ -122,13 +122,22 @@ export function ApiDocsView({
   const [resText, setResText] = useState('// Click Send Request to test live against your gateway');
   const [snipLang, setSnipLang] = useState<'n8n' | 'curl' | 'js' | 'py'>('n8n');
   const [mobilePane, setMobilePane] = useState<'list' | 'request'>('request');
+  const [revealToken, setRevealToken] = useState(false);
 
   const method = useMemo(() => METHODS.find((m) => m.key === activeKey) || METHODS[0], [activeKey]);
   const baseUrl = publicBaseUrl || window.location.origin;
-  const endpointPath = activeInstance
-    ? `/waInstance${activeInstance.id}/${method.key}/${activeInstance.apiToken}`
-    : `/waInstance1101/${method.key}/YOUR_TOKEN`;
-  const fullUrl = `${baseUrl}${endpointPath}`;
+  const suffix = method.key === 'deleteNotification' ? '/1' : '';
+  const realEndpointPath = activeInstance
+    ? `/waInstance${activeInstance.id}/${method.key}/${activeInstance.apiToken}${suffix}`
+    : `/waInstance1101/${method.key}/YOUR_TOKEN${suffix}`;
+  const displayToken = revealToken
+    ? activeInstance?.apiToken || 'YOUR_TOKEN'
+    : 'pb_live_••••••••••••';
+  const displayPath = activeInstance
+    ? `/waInstance${activeInstance.id}/${method.key}/${displayToken}${suffix}`
+    : `/waInstance1101/${method.key}/YOUR_TOKEN${suffix}`;
+  const fullUrl = `${baseUrl}${displayPath}`;
+  const copyUrl = `${baseUrl}${realEndpointPath}`;
 
   const selectMethod = (m: ApiMethodSpec) => {
     setActiveKey(m.key);
@@ -143,7 +152,7 @@ export function ApiDocsView({
     setResStatus('Sending...');
     const t0 = performance.now();
     try {
-      const res = await fetch(endpointPath, {
+      const res = await fetch(realEndpointPath, {
         method: method.verb,
         headers: method.verb === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
         body: method.verb === 'POST' ? bodyText : undefined,
@@ -173,7 +182,7 @@ export function ApiDocsView({
           type: 'n8n-nodes-base.httpRequest',
           parameters: {
             method: method.verb,
-            url: fullUrl,
+            url: copyUrl,
             sendBody: method.verb === 'POST',
             jsonBody: method.verb === 'POST' ? bodyText : undefined,
           },
@@ -184,20 +193,25 @@ export function ApiDocsView({
     }
     if (snipLang === 'curl') {
       return method.verb === 'GET' || method.verb === 'DELETE'
-        ? `curl -X ${method.verb} "${fullUrl}"`
-        : `curl -X POST "${fullUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '${bodyText}'`;
+        ? `curl -X ${method.verb} "${copyUrl}"`
+        : `curl -X POST "${copyUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '${bodyText}'`;
     }
     if (snipLang === 'js') {
       return method.verb === 'GET' || method.verb === 'DELETE'
-        ? `const res = await fetch("${fullUrl}", { method: "${method.verb}" });\nconsole.log(await res.json());`
-        : `const res = await fetch("${fullUrl}", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify(${bodyText})\n});\nconsole.log(await res.json());`;
+        ? `const res = await fetch("${copyUrl}", { method: "${method.verb}" });\nconsole.log(await res.json());`
+        : `const res = await fetch("${copyUrl}", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify(${bodyText})\n});\nconsole.log(await res.json());`;
     }
     return method.verb === 'GET'
-      ? `import requests\nprint(requests.get("${fullUrl}").json())`
+      ? `import requests\nprint(requests.get("${copyUrl}").json())`
       : method.verb === 'DELETE'
-      ? `import requests\nprint(requests.delete("${fullUrl}").json())`
-      : `import requests\nprint(requests.post("${fullUrl}", json=${bodyText}).json())`;
-  }, [snipLang, method, fullUrl, bodyText]);
+      ? `import requests\nprint(requests.delete("${copyUrl}").json())`
+      : `import requests\nprint(requests.post("${copyUrl}", json=${bodyText}).json())`;
+  }, [snipLang, method, copyUrl, bodyText]);
+
+  const snippetDisplay = useMemo(
+    () => (revealToken || !activeInstance ? snippet : snippet.replaceAll(activeInstance.apiToken, 'pb_live_••••••••••••')),
+    [snippet, revealToken, activeInstance]
+  );
 
   const filtered = METHODS.filter((m) => {
     const matchCat = category === 'All' || m.cat === category;
@@ -210,24 +224,44 @@ export function ApiDocsView({
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="space-y-1">
-          <h1 className="text-xl font-semibold tracking-tight text-[var(--fg)]">API Docs</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-[var(--fg)]">API Docs</h1>
           <p className="text-xs text-[var(--muted)]">
-            {METHODS.length} Green-API compatible endpoints — test live and copy n8n snippets.
+            {METHODS.length} Green-API compatible endpoints — token masked for safe screenshots.
           </p>
         </div>
-        {instances.length > 0 && activeInstance && (
-          <select
-            value={activeInstance.id}
-            onChange={(e) => onSelectInstance(Number(e.target.value))}
-            className="input-field rounded-md px-2.5 py-1.5 font-mono text-xs"
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRevealToken((v) => !v)}
+            className="btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
           >
-            {instances.map((i) => (
-              <option key={i.id} value={i.id}>
-                {i.name} (#{i.id})
-              </option>
-            ))}
-          </select>
-        )}
+            {revealToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            <span>{revealToken ? 'Hide Token' : 'Show Token'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(copyUrl);
+              onNotify(`Copied real URL for ${method.key}`);
+            }}
+            className="btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+          >
+            <Copy className="h-3.5 w-3.5" /> Copy URL
+          </button>
+          {instances.length > 1 && activeInstance && (
+            <select
+              value={activeInstance.id}
+              onChange={(e) => onSelectInstance(Number(e.target.value))}
+              className="input-field rounded-lg px-2.5 py-1.5 font-mono text-xs"
+            >
+              {instances.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {i.name} (#{i.id})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
       </div>
 
       {/* Mobile pane switch */}
@@ -260,12 +294,25 @@ export function ApiDocsView({
           }`}
         >
           <div className="space-y-2 border-b border-[var(--border)] p-3">
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search endpoints..."
-              className="input-field w-full rounded-md px-3 py-1.5 text-xs"
-            />
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search endpoints..."
+                className="input-field w-full rounded-lg py-1.5 pl-8 pr-7 text-xs"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--fg)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
             <div className="flex flex-wrap gap-1">
               {CATEGORIES.map((cat) => (
                 <button
@@ -427,8 +474,8 @@ export function ApiDocsView({
                   <Copy className="h-3 w-3" /> Copy
                 </button>
               </div>
-              <pre className="min-h-[160px] max-h-[260px] overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11px] text-[var(--code-fg)]">
-                {snippet}
+              <pre className="surface-inset min-h-[160px] max-h-[260px] overflow-auto rounded-lg p-3 font-mono text-[11px] text-[var(--code-fg)]">
+                {snippetDisplay}
               </pre>
             </div>
           </div>
