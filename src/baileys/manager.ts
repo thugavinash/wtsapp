@@ -7,6 +7,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
+  proto,
   type AnyMessageContent,
   type WAMessage,
   type WASocket,
@@ -728,25 +729,36 @@ export class BaileysManager {
     sock.ev.on('contacts.upsert', async (contacts) => {
       try {
         const now = new Date().toISOString();
-        const mapped = contacts
-          .filter((c) => Boolean(c.id))
-          .map((c) => {
-            const rec = c as unknown as { name?: string; notify?: string; lid?: string; phoneNumber?: string };
-            const rawId = c.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : c.id;
-            const chatId = jidToChatId(rawId);
-            const lid = rec.lid ? jidToChatId(rec.lid) : c.id.endsWith('@lid') ? jidToChatId(c.id) : null;
-            return {
-              instanceId,
-              chatId,
-              name: rec.name || rec.notify || null,
-              lid,
-              isGroup: chatId.endsWith('@g.us'),
-              updatedAt: now,
-            };
+        const mapped = [];
+        for (const c of contacts) {
+          if (!c.id || c.id === 'status@broadcast' || c.id.endsWith('@broadcast')) continue;
+          const rec = c as unknown as {
+            name?: string;
+            notify?: string;
+            verifiedName?: string;
+            lid?: string;
+            phoneNumber?: string;
+          };
+          const rawId = c.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : c.id;
+          const chatId = await this.resolveCanonicalChatId(sock, rawId);
+          if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@broadcast')) continue;
+          const lid = rec.lid ? jidToChatId(rec.lid) : c.id.endsWith('@lid') ? jidToChatId(c.id) : null;
+          const cleanName = rec.name || rec.verifiedName || rec.notify || null;
+          if (!cleanName && !lid) continue;
+          mapped.push({
+            instanceId,
+            chatId,
+            name: cleanName,
+            lid,
+            isGroup: chatId.endsWith('@g.us'),
+            updatedAt: now,
           });
-        await this.store.upsertContacts(mapped);
-        if (mapped.some((m) => Boolean(m.lid))) {
-          this.scheduleReconcile(instanceId, sock, 1500);
+        }
+        if (mapped.length > 0) {
+          await this.store.upsertContacts(mapped);
+          if (mapped.some((m) => Boolean(m.lid))) {
+            this.scheduleReconcile(instanceId, sock, 1500);
+          }
         }
       } catch (err) {
         logger.warn({ instanceId, err }, 'contacts.upsert sync failed');
@@ -758,16 +770,51 @@ export class BaileysManager {
         const now = new Date().toISOString();
         const mapped = [];
         for (const u of updates) {
-          if (!u.id || u.id === 'status@broadcast') continue;
-          const rec = u as unknown as { name?: string; notify?: string; lid?: string; phoneNumber?: string };
+          if (!u.id || u.id === 'status@broadcast' || u.id.endsWith('@broadcast')) continue;
+          const rec = u as unknown as {
+            name?: string;
+            notify?: string;
+            verifiedName?: string;
+            lid?: string;
+            phoneNumber?: string;
+          };
           const rawId = u.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : u.id;
           const chatId = await this.resolveCanonicalChatId(sock, rawId);
+          if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@broadcast')) continue;
+
+          // Baileys emits { id, name: undefined, notify: undefined } when a contact is deleted on phone
+          if (
+            'name' in u &&
+            u.name === undefined &&
+            'notify' in u &&
+            u.notify === undefined &&
+            !rec.lid &&
+            !rec.verifiedName
+          ) {
+            await this.store.deleteContact(instanceId, chatId).catch(() => {});
+            continue;
+          }
+
           const lid = rec.lid ? jidToChatId(rec.lid) : u.id.endsWith('@lid') ? jidToChatId(u.id) : null;
-          if (!rec.name && !rec.notify && !lid) continue;
+          // Prefer real saved name / verified business name; don't create brand-new stranger rows from pushName-only updates
+          const realName = rec.name || rec.verifiedName || null;
+          if (!realName && !lid) {
+            if (rec.notify) {
+              const existing = await this.store.getContact(instanceId, chatId).catch(() => null);
+              if (existing && !existing.name) {
+                mapped.push({
+                  ...existing,
+                  name: rec.notify,
+                  updatedAt: now,
+                });
+              }
+            }
+            continue;
+          }
           mapped.push({
             instanceId,
             chatId,
-            name: rec.name || rec.notify || null,
+            name: realName,
             lid,
             isGroup: chatId.endsWith('@g.us'),
             updatedAt: now,
@@ -789,9 +836,10 @@ export class BaileysManager {
       try {
         const now = new Date().toISOString();
         const rows = [];
-        for (const c of chats.filter((x) => Boolean(x.id) && x.id !== 'status@broadcast').slice(0, 1000)) {
+        for (const c of chats.filter((x) => Boolean(x.id) && x.id !== 'status@broadcast' && !x.id!.endsWith('@broadcast')).slice(0, 1000)) {
           const rawChatId = c.id!;
           const chatId = await this.resolveCanonicalChatId(sock, rawChatId);
+          if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@broadcast')) continue;
           const lid = rawChatId.endsWith('@lid') ? jidToChatId(rawChatId) : null;
           rows.push({
             instanceId,
@@ -819,22 +867,35 @@ export class BaileysManager {
 
     // Sync initial recent chats, contacts & messages immediately after QR scan
     // (No media downloads during history sync to stay lightweight on Render Free 512 MB RAM)
-    sock.ev.on('messaging-history.set', async ({ chats, contacts, messages }) => {
+    sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, syncType }) => {
       try {
         const now = new Date().toISOString();
+        const isPushNameSync = syncType === proto.HistorySync.HistorySyncType.PUSH_NAME;
+        // PUSH_NAME history dumps random old strangers/group members' nicknames — NEVER insert those as Contacts!
+        if (isPushNameSync) {
+          logger.debug({ instanceId, count: (contacts || []).length }, 'Skipped PUSH_NAME stranger history batch');
+          return;
+        }
         const contactBatch = new Map<string, { instanceId: number; chatId: string; name: string | null; lid: string | null; isGroup: boolean; updatedAt: string }>();
 
         for (const c of (contacts || []).slice(0, 2500)) {
-          if (!c.id || c.id === 'status@broadcast') continue;
-          const rec = c as unknown as { name?: string; notify?: string; lid?: string; phoneNumber?: string };
+          if (!c.id || c.id === 'status@broadcast' || c.id.endsWith('@broadcast')) continue;
+          const rec = c as unknown as {
+            name?: string;
+            notify?: string;
+            verifiedName?: string;
+            lid?: string;
+            phoneNumber?: string;
+          };
           const rawId = c.id.endsWith('@lid') && rec.phoneNumber ? rec.phoneNumber : c.id;
           const chatId = await this.resolveCanonicalChatId(sock, rawId);
+          if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@broadcast')) continue;
           const lid = rec.lid ? jidToChatId(rec.lid) : c.id.endsWith('@lid') ? jidToChatId(c.id) : null;
           const prev = contactBatch.get(chatId);
           contactBatch.set(chatId, {
             instanceId,
             chatId,
-            name: rec.name || rec.notify || prev?.name || null,
+            name: rec.name || rec.verifiedName || rec.notify || prev?.name || null,
             lid: lid || prev?.lid || null,
             isGroup: chatId.endsWith('@g.us'),
             updatedAt: now,
@@ -842,8 +903,9 @@ export class BaileysManager {
         }
 
         for (const ch of (chats || []).slice(0, 1000)) {
-          if (!ch.id || ch.id === 'status@broadcast') continue;
+          if (!ch.id || ch.id === 'status@broadcast' || ch.id.endsWith('@broadcast')) continue;
           const chatId = await this.resolveCanonicalChatId(sock, ch.id);
+          if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@broadcast')) continue;
           const lid = ch.id.endsWith('@lid') ? jidToChatId(ch.id) : null;
           const prev = contactBatch.get(chatId);
           contactBatch.set(chatId, {
@@ -859,7 +921,7 @@ export class BaileysManager {
         const recentMsgs = [...(messages || [])]
           .filter((m) => Boolean(m.message && m.key?.remoteJid && m.key?.id))
           .sort((a, b) => Number(b.messageTimestamp || 0) - Number(a.messageTimestamp || 0))
-          .slice(0, 600);
+          .slice(0, 800);
 
         const msgBatch: Array<{
           instanceId: number;

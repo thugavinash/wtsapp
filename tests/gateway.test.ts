@@ -867,6 +867,16 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     const zaraIdx = zeroMsg.findIndex((s) => s.name === 'Zara Final');
     const rawPhoneIdx = zeroMsg.findIndex((s) => s.chatId === '919999888777@c.us');
     assert.ok(zaraIdx !== -1 && rawPhoneIdx !== -1 && zaraIdx < rawPhoneIdx);
+
+    // Broadcast lists must be excluded, and deleteContact removes phone-deleted contacts cleanly
+    await store.upsertContacts([
+      { instanceId: inst.id, chatId: '123456789@broadcast', name: 'Old Broadcast', isGroup: false, updatedAt: new Date().toISOString() },
+      { instanceId: inst.id, chatId: '919123456789@c.us', name: 'Deleted Contact', isGroup: false, updatedAt: new Date().toISOString() },
+    ]);
+    await store.deleteContact(inst.id, '919123456789@c.us');
+    const cleaned = await store.listChatSummaries(inst.id, 3000);
+    assert.ok(!cleaned.some((s) => s.chatId === '123456789@broadcast'));
+    assert.ok(!cleaned.some((s) => s.chatId === '919123456789@c.us'));
   });
 
   it('rekeys outgoing messageId, recovers stuck processing queue jobs, ignores old history in daily cap, and rejects malformed URL encoding', async () => {

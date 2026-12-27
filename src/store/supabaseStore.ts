@@ -440,7 +440,7 @@ export class SupabaseStore implements DataStore {
       }
     >();
     for (const m of recent) {
-      if (m.chatId === 'status@broadcast') continue;
+      if (m.chatId === 'status@broadcast' || m.chatId.endsWith('@broadcast')) continue;
       const cid = canonicalize(m.chatId);
       const incomingName = !cid.endsWith('@g.us') && m.direction === 'incoming' ? m.senderName : null;
       const existing = map.get(cid);
@@ -471,7 +471,7 @@ export class SupabaseStore implements DataStore {
     }
     // Append synced contacts with 0 messages LAST (timestamp 0), skipping mapped or unnamed @lid noise
     for (const c of contacts) {
-      if (c.chatId === 'status@broadcast') continue;
+      if (c.chatId === 'status@broadcast' || c.chatId.endsWith('@broadcast')) continue;
       const cid = canonicalize(c.chatId);
       if (map.has(cid)) continue;
       const resolvedName = resolveName(cid, c.name);
@@ -524,11 +524,11 @@ export class SupabaseStore implements DataStore {
     const instanceId = contacts[0].instanceId;
     // Fetch ONLY existing rows matching the incoming batch chat_ids (avoids scanning 2,000+ rows per live msg)
     const uniqueIds = [...new Set(contacts.map((c) => c.chatId))];
-    const prevMap = new Map<string, { name: string | null; lid: string | null }>();
+    const prevMap = new Map<string, { name: string | null; lid: string | null; isGroup: boolean }>();
     for (let i = 0; i < uniqueIds.length; i += 200) {
       const { data, error } = await this.client
         .from('wa_contacts')
-        .select('chat_id, name, lid')
+        .select('chat_id, name, lid, is_group')
         .eq('instance_id', instanceId)
         .in('chat_id', uniqueIds.slice(i, i + 200));
       if (error) throw new Error(error.message);
@@ -536,6 +536,7 @@ export class SupabaseStore implements DataStore {
         prevMap.set(String(r.chat_id), {
           name: (r.name as string | null) ?? null,
           lid: (r.lid as string | null) ?? null,
+          isGroup: Boolean(r.is_group),
         });
       }
     }
@@ -553,7 +554,7 @@ export class SupabaseStore implements DataStore {
         chat_id: c.chatId,
         name: c.name || cur?.name || prev?.name || null,
         lid: c.lid || cur?.lid || prev?.lid || null,
-        is_group: c.isGroup || Boolean(cur?.is_group),
+        is_group: c.isGroup || Boolean(cur?.is_group) || Boolean(prev?.isGroup),
         updated_at: c.updatedAt,
       });
     }
@@ -575,6 +576,7 @@ export class SupabaseStore implements DataStore {
         .from('wa_contacts')
         .select('*')
         .eq('instance_id', instanceId)
+        .order('chat_id', { ascending: true })
         .range(from, from + pageSize - 1);
       if (error) throw new Error(error.message);
       const batch = data || [];
@@ -610,6 +612,15 @@ export class SupabaseStore implements DataStore {
       isGroup: Boolean(data.is_group),
       updatedAt: String(data.updated_at),
     };
+  }
+
+  async deleteContact(instanceId: number, chatId: string): Promise<void> {
+    const { error } = await this.client
+      .from('wa_contacts')
+      .delete()
+      .eq('instance_id', instanceId)
+      .eq('chat_id', chatId);
+    if (error) throw new Error(error.message);
   }
 
   async mergeChatAlias(instanceId: number, fromLid: string, toPn: string): Promise<number> {

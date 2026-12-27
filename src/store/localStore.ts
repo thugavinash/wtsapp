@@ -390,7 +390,7 @@ export class LocalStore implements DataStore {
     };
 
     for (const m of this.db.messages) {
-      if (m.instanceId !== instanceId || m.chatId === 'status@broadcast') continue;
+      if (m.instanceId !== instanceId || m.chatId === 'status@broadcast' || m.chatId.endsWith('@broadcast')) continue;
       const cid = canonicalize(m.chatId);
       const incomingName = !cid.endsWith('@g.us') && m.direction === 'incoming' ? m.senderName : null;
       const existing = map.get(cid);
@@ -422,7 +422,7 @@ export class LocalStore implements DataStore {
     }
     // Append synced contacts with 0 messages LAST (timestamp 0), skipping mapped or unnamed @lid noise
     for (const c of contactByChat.values()) {
-      if (c.chatId === 'status@broadcast') continue;
+      if (c.chatId === 'status@broadcast' || c.chatId.endsWith('@broadcast')) continue;
       const cid = canonicalize(c.chatId);
       if (map.has(cid)) continue;
       if (cid.endsWith('@lid') && !c.name && !contactByChat.get(cid)?.name && !contactByLid.get(cid)?.name) {
@@ -492,6 +492,14 @@ export class LocalStore implements DataStore {
 
   async getContact(instanceId: number, chatId: string): Promise<WaContactRecord | null> {
     return this.db.contacts[`${instanceId}::${chatId}`] ?? null;
+  }
+
+  async deleteContact(instanceId: number, chatId: string): Promise<void> {
+    const key = `${instanceId}::${chatId}`;
+    if (this.db.contacts[key]) {
+      delete this.db.contacts[key];
+      this.scheduleSave();
+    }
   }
 
   async mergeChatAlias(instanceId: number, fromLid: string, toPn: string): Promise<number> {
