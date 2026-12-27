@@ -311,26 +311,53 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] md:flex">
-      {/* Slim Desktop Icon Rail (68px — Linear/Raycast craft!) */}
-      <aside className="hidden w-[68px] shrink-0 flex-col items-center justify-between border-r border-[var(--border)] bg-[var(--sidebar)] py-3 md:sticky md:top-0 md:flex md:h-screen">
-        <div className="flex w-full flex-col items-center gap-4">
-          <button
-            type="button"
-            onClick={() => setView('home')}
-            title="PINGBOX Home"
-            aria-label="PINGBOX Home"
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-[var(--accent-fg)] transition hover:bg-[#34d399]"
-          >
-            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M4 12h4l2.5-6 3 12L16 12h4" />
-            </svg>
-          </button>
+      {/* Full Labeled Desktop Sidebar (240px) */}
+      <aside className="hidden w-[240px] shrink-0 flex-col justify-between border-r border-[var(--border)] bg-[var(--sidebar)] md:sticky md:top-0 md:flex md:h-screen">
+        <div className="flex flex-col">
+          {/* Brand Header */}
+          <div className="flex h-[58px] items-center gap-3 border-b border-[var(--border)] px-4">
+            <button
+              type="button"
+              onClick={() => setView('home')}
+              className="flex items-center gap-2.5 text-left"
+            >
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-fg)]">
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 12h4l2.5-6 3 12L16 12h4" />
+                </svg>
+              </div>
+              <span className="text-base font-semibold tracking-tight text-[var(--fg)]">PINGBOX</span>
+            </button>
+          </div>
 
-          <nav className="flex w-full flex-col items-center gap-1.5 px-2" aria-label="Primary navigation">
+          {/* Active Number Switcher */}
+          {overview && overview.instances.length > 0 && (
+            <div className="border-b border-[var(--border)] px-3.5 py-3">
+              <div className="mb-1.5 px-1 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
+                Active Number
+              </div>
+              <select
+                value={activeInstance?.id ?? ''}
+                onChange={(e) => setSelectedId(Number(e.target.value))}
+                className="input-field w-full rounded-lg px-2.5 py-2 font-mono text-xs"
+              >
+                {overview.instances.map((i) => (
+                  <option key={i.id} value={i.id} className="bg-[#101014]">
+                    {i.name} (#{i.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Primary Navigation */}
+          <nav className="flex flex-col gap-1 p-3" aria-label="Primary navigation">
             {NAV_ITEMS.map(({ id, label, Icon }) => {
               const active = view === id;
               const badge =
-                id === 'chats' && overview && overview.stats.pendingQueueCount > 0
+                id === 'numbers' && overview
+                  ? overview.instances.length
+                  : id === 'chats' && overview && overview.stats.pendingQueueCount > 0
                   ? overview.stats.pendingQueueCount
                   : null;
               return (
@@ -338,20 +365,27 @@ export function App() {
                   key={id}
                   type="button"
                   onClick={() => setView(id)}
-                  title={label}
-                  aria-label={label}
-                  className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                  className={`relative flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
                     active
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                      : 'text-[var(--muted)] hover:bg-white/[0.06] hover:text-[var(--fg)]'
+                      : 'text-[var(--fg-secondary)] hover:bg-white/[0.05] hover:text-[var(--fg)]'
                   }`}
                 >
                   {active && (
-                    <span className="absolute -left-2 h-5 w-[3px] rounded-r-full bg-[var(--accent)]" />
+                    <span className="absolute left-0 h-5 w-[3px] rounded-r-full bg-[var(--accent)]" />
                   )}
-                  <Icon className="h-[18px] w-[18px]" />
+                  <span className="flex items-center gap-3">
+                    <Icon className="h-[18px] w-[18px] shrink-0" />
+                    <span>{label}</span>
+                  </span>
                   {badge !== null && (
-                    <span className="absolute right-1 top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[var(--accent)] px-1 font-mono text-[9px] font-bold text-[var(--accent-fg)]">
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                        active
+                          ? 'bg-[var(--accent)]/20 text-[var(--accent-text)]'
+                          : 'bg-white/[0.06] text-[var(--muted)]'
+                      }`}
+                    >
                       {badge}
                     </span>
                   )}
@@ -361,35 +395,40 @@ export function App() {
           </nav>
         </div>
 
-        <div className="flex flex-col items-center gap-2">
+        {/* Bottom Sidebar Footer */}
+        <div className="space-y-2.5 border-t border-[var(--border)] p-3.5">
           <button
             type="button"
             onClick={() => setCmdOpen(true)}
-            title="Search & Commands (Ctrl+K)"
-            aria-label="Search commands"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--muted)] transition hover:bg-white/[0.06] hover:text-[var(--fg)]"
+            className="surface-inset flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs text-[var(--muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
           >
-            <Search className="h-4 w-4" />
+            <span className="flex items-center gap-2">
+              <Search className="h-3.5 w-3.5" />
+              <span>Search...</span>
+            </span>
+            <kbd className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px]">⌘K</kbd>
           </button>
-          <div
-            title={`${liveCount}/${overview?.instances.length ?? 0} connected · ${overview?.storageMode || ''}`}
-            className="flex h-8 w-8 items-center justify-center"
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                liveCount > 0 ? 'radar-dot bg-[var(--ok-dot)]' : 'bg-[var(--warn-dot)]'
-              }`}
-            />
+
+          <div className="flex items-center justify-between px-1 font-mono text-[11px] text-[var(--muted)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  liveCount > 0 ? 'radar-dot bg-[var(--ok-dot)]' : 'bg-[var(--warn-dot)]'
+                }`}
+              />
+              {liveCount}/{overview?.instances.length ?? 0} online
+            </span>
+            <span className="uppercase text-[var(--accent-text)]">{overview?.storageMode || '—'}</span>
           </div>
+
           {requiresKey && (
             <button
               type="button"
               onClick={() => void handleSignOut()}
-              title="Sign out"
-              aria-label="Sign out"
-              className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--muted)] transition hover:bg-white/[0.06] hover:text-[var(--err-fg)]"
+              className="btn-ghost flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs text-[var(--muted)] hover:text-[var(--err-fg)]"
             >
               <LogOut className="h-4 w-4" />
+              <span>Sign out</span>
             </button>
           )}
         </div>
@@ -480,12 +519,12 @@ export function App() {
             <button
               type="button"
               onClick={() => setAddOpen(true)}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium ${
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium ${
                 liveCount > 0 ? 'btn-secondary' : 'btn-primary'
-              }`}
+              } ${view === 'numbers' ? 'md:hidden' : ''}`}
               aria-label="Add number"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-4 w-4" />
               <span className="hidden sm:inline">Add</span>
             </button>
           </div>
@@ -496,8 +535,8 @@ export function App() {
           key={view}
           className={`view-enter mx-auto w-full flex-1 ${
             isChats
-              ? 'max-w-[1600px] px-0 pb-[60px] pt-0 sm:px-3 sm:pt-3 md:pb-3'
-              : 'max-w-6xl px-4 pb-24 pt-6 sm:px-6 md:pb-12'
+              ? 'max-w-[1680px] px-0 pb-[68px] pt-0 sm:px-3 sm:pt-3 md:pb-3'
+              : 'max-w-[1400px] px-4 pb-28 pt-6 sm:px-7 md:pb-12'
           }`}
         >
           {loading || !overview ? (
@@ -600,14 +639,14 @@ export function App() {
                 setView(id);
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
-              className={`relative flex min-h-[54px] flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
+              className={`relative flex min-h-[62px] flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
                 active ? 'text-[var(--accent-text)]' : 'text-[var(--muted)]'
               }`}
             >
               {active && (
-                <span className="absolute inset-x-4 top-0 h-[2px] rounded-b-full bg-[var(--accent)]" />
+                <span className="absolute inset-x-3 top-0 h-[2.5px] rounded-b-full bg-[var(--accent)]" />
               )}
-              <Icon className="h-[18px] w-[18px] shrink-0" />
+              <Icon className="h-5 w-5 shrink-0" />
               <span className="leading-none">{short}</span>
             </button>
           );

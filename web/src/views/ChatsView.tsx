@@ -534,7 +534,7 @@ export function ChatsView({
   );
 
   return (
-    <div className="flex h-[calc(100vh-112px)] min-h-[500px] flex-col overflow-hidden bg-[var(--card)] sm:rounded-xl sm:border sm:border-[var(--border)] md:h-[calc(100vh-76px)]">
+    <div className="flex h-[calc(100dvh-122px)] min-h-[480px] flex-col overflow-hidden bg-[var(--card)] sm:rounded-xl sm:border sm:border-[var(--border)] md:h-[calc(100dvh-80px)]">
       {paneTab === 'chats' ? (
         <div className="flex min-h-0 flex-1">
           {/* PANE 1: Clean Conversation List */}

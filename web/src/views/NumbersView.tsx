@@ -536,7 +536,7 @@ export function NumbersView({
           </button>
         </div>
       ) : instances.length === 1 ? (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(340px,420px)_1fr]">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(380px,460px)_1fr]">
           <NumberCard
             inst={instances[0]}
             publicBaseUrl={publicBaseUrl}
