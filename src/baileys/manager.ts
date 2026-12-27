@@ -14,6 +14,7 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
+import { MessageBurstDebouncer, type FlushedBurst } from '../services/burstDebounce.js';
 import type { WebhookService } from '../services/webhooks.js';
 import type { DataStore } from '../store/types.js';
 import type { InstanceState, OutgoingQueueJob, WaInstanceRecord } from '../types.js';
@@ -213,10 +214,36 @@ export class BaileysManager {
   private sentByApiIds = new Map<string, number>();
   private seenNotifyIds = new Map<string, number>();
   private reconcileTimers = new Map<number, NodeJS.Timeout>();
+  private burstDebouncer: MessageBurstDebouncer;
 
   constructor(store: DataStore, webhooks: WebhookService) {
     this.store = store;
     this.webhooks = webhooks;
+    this.burstDebouncer = new MessageBurstDebouncer(
+      (burst) => this.dispatchFlushedBurst(burst),
+      { debounceMs: 4000, maxWaitMs: 12_000 }
+    );
+  }
+
+  private async dispatchFlushedBurst(burst: FlushedBurst): Promise<void> {
+    const latest = await this.store.getInstance(burst.instanceId);
+    if (!latest) return;
+    const messageData: Record<string, unknown> = {
+      typeMessage: 'textMessage',
+      textMessageData: { textMessage: burst.combinedText },
+    };
+    if (burst.texts.length > 1) {
+      messageData.batchedCount = burst.texts.length;
+      messageData.batchedMessages = burst.texts;
+    }
+    if (burst.quotedMessage) {
+      messageData.quotedMessage = burst.quotedMessage;
+    }
+    await this.webhooks.dispatch(latest, 'incomingMessageReceived', {
+      idMessage: burst.idMessage,
+      senderData: burst.senderData,
+      messageData,
+    });
   }
 
   private getOrCreateSession(instanceId: number): ManagedSession {
@@ -1059,24 +1086,27 @@ export class BaileysManager {
           fromMe &&
           !isApiEcho &&
           type === 'notify' &&
-          current.settings.autoPauseOnManualReply === 'yes' &&
           chatId !== 'status@broadcast' &&
           !chatId.endsWith('@newsletter')
         ) {
-          const mins = current.settings.autoPauseDurationMinutes || 30;
-          const until = Date.now() + mins * 60_000;
-          const next = mergeSettings(current.settings, {
-            pausedUntil: { ...(current.settings.pausedUntil || {}), [chatId]: until },
-          });
-          await this.store.updateInstanceSettings(instanceId, next).catch(() => {});
-          current.settings = next;
-          this.webhooks.emitLive({
-            type: 'state',
-            instanceId,
-            tag: 'SYS',
-            summary: `Auto-paused AI for ${mins}m (manual reply)`,
-            meta: chatId,
-          });
+          // Owner jumped in personally -> cancel any pending incoming burst so stale AI reply never fires
+          this.burstDebouncer.cancelChat(instanceId, chatId);
+          if (current.settings.autoPauseOnManualReply === 'yes') {
+            const mins = current.settings.autoPauseDurationMinutes || 30;
+            const until = Date.now() + mins * 60_000;
+            const next = mergeSettings(current.settings, {
+              pausedUntil: { ...(current.settings.pausedUntil || {}), [chatId]: until },
+            });
+            await this.store.updateInstanceSettings(instanceId, next).catch(() => {});
+            current.settings = next;
+            this.webhooks.emitLive({
+              type: 'state',
+              instanceId,
+              tag: 'SYS',
+              summary: `Auto-paused AI for ${mins}m (manual reply)`,
+              meta: chatId,
+            });
+          }
         }
 
         const webhookType = fromMe
@@ -1085,16 +1115,39 @@ export class BaileysManager {
             : 'outgoingMessageReceived'
           : 'incomingMessageReceived';
 
-        await this.webhooks.dispatch(current, webhookType, {
-          idMessage: msgId,
-          senderData: {
-            chatId,
-            sender: senderJid,
-            senderName: m.pushName || '',
-            chatName: m.pushName || chatId.split('@')[0],
-          },
-          messageData,
-        });
+        const isIncomingText =
+          !fromMe &&
+          (info.typeMessage === 'textMessage' || info.typeMessage === 'extendedTextMessage') &&
+          Boolean(info.text.trim());
+
+        if (isIncomingText && !chatId.endsWith('@newsletter') && chatId !== 'status@broadcast') {
+          this.burstDebouncer.enqueue(instanceId, {
+            idMessage: msgId,
+            text: info.text.trim(),
+            senderData: {
+              chatId,
+              sender: senderJid,
+              senderName: m.pushName || '',
+              chatName: m.pushName || chatId.split('@')[0],
+            },
+            quotedMessage: info.quotedMessage,
+          });
+        } else {
+          // Flush any pending text burst first to preserve message ordering before media/other events
+          if (!fromMe) {
+            this.burstDebouncer.flushChat(instanceId, chatId);
+          }
+          await this.webhooks.dispatch(current, webhookType, {
+            idMessage: msgId,
+            senderData: {
+              chatId,
+              sender: senderJid,
+              senderName: m.pushName || '',
+              chatName: m.pushName || chatId.split('@')[0],
+            },
+            messageData,
+          });
+        }
 
         if (!fromMe && current.settings.markIncomingMessagesReaded === 'yes' && m.key.remoteJid) {
           void sock.readMessages([m.key]).catch(() => {});
@@ -1223,6 +1276,7 @@ export class BaileysManager {
   }
 
   async stopSocket(instanceId: number): Promise<void> {
+    this.burstDebouncer.clearInstance(instanceId);
     const rt = this.reconcileTimers.get(instanceId);
     if (rt) {
       clearTimeout(rt);

@@ -18,6 +18,7 @@ process.env.LOCAL_DATA_DIR = tmpDir;
 const { createApp } = await import('../src/app.js');
 const { BaileysManager } = await import('../src/baileys/manager.js');
 const { decryptString, encryptString } = await import('../src/crypto.js');
+const { MessageBurstDebouncer } = await import('../src/services/burstDebounce.js');
 const { OutgoingQueueService } = await import('../src/services/queue.js');
 const { RateLimiter } = await import('../src/services/rateLimit.js');
 const { WebhookService } = await import('../src/services/webhooks.js');
@@ -102,6 +103,45 @@ describe('Core utilities & security', () => {
       evaluateAutomationFilter(DEFAULT_INSTANCE_SETTINGS, '919999999999@broadcast', 'incomingMessageReceived'),
       { allowed: false, reason: 'broadcast_ignored' }
     );
+  });
+
+  it('batches rapid back-to-back incoming messages into one combined webhook burst', async () => {
+    const flushed: Array<{ idMessage: string; combinedText: string; texts: string[] }> = [];
+    const debouncer = new MessageBurstDebouncer((b) => {
+      flushed.push(b);
+    }, { debounceMs: 80, maxWaitMs: 220 });
+
+    const senderData = {
+      chatId: '919876543210@c.us',
+      sender: '919876543210@c.us',
+      senderName: 'Avinash',
+      chatName: 'Avinash',
+    };
+    debouncer.enqueue(1101, { idMessage: 'M1', text: 'hi', senderData });
+    await new Promise((r) => setTimeout(r, 35));
+    debouncer.enqueue(1101, { idMessage: 'M2', text: 'em chestunnav', senderData });
+    await new Promise((r) => setTimeout(r, 35));
+    debouncer.enqueue(1101, { idMessage: 'M3', text: 'call cheyava', senderData });
+    await new Promise((r) => setTimeout(r, 35));
+    debouncer.enqueue(1101, { idMessage: 'M4', text: 'urgent', senderData });
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(flushed.length, 1);
+    assert.equal(flushed[0].idMessage, 'M4');
+    assert.equal(flushed[0].texts.length, 4);
+    assert.equal(flushed[0].combinedText, 'hi\nem chestunnav\ncall cheyava\nurgent');
+
+    // Manual reply cancels pending burst
+    debouncer.enqueue(1101, { idMessage: 'M5', text: 'waiting', senderData });
+    debouncer.cancelChat(1101, '919876543210@c.us');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(flushed.length, 1);
+
+    // Media/non-text flushes pending burst immediately
+    debouncer.enqueue(1101, { idMessage: 'M6', text: 'see this pic', senderData });
+    debouncer.flushChat(1101, '919876543210@c.us');
+    assert.equal(flushed.length, 2);
+    assert.equal(flushed[1].combinedText, 'see this pic');
   });
 });
 
