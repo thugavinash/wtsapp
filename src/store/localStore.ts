@@ -205,6 +205,15 @@ export class LocalStore implements DataStore {
     return this.db.authKeys[`${instanceId}::${keyId}`] ?? null;
   }
 
+  async getAuthKeys(instanceId: number, keyIds: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const k of keyIds) {
+      const val = this.db.authKeys[`${instanceId}::${k}`];
+      if (val !== undefined) out[k] = val;
+    }
+    return out;
+  }
+
   async setAuthKeys(instanceId: number, entries: Record<string, string | null>): Promise<void> {
     for (const [k, v] of Object.entries(entries)) {
       const ck = `${instanceId}::${k}`;

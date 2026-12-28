@@ -224,6 +224,24 @@ export class SupabaseStore implements DataStore {
     return data ? String(data.cipher_data) : null;
   }
 
+  async getAuthKeys(instanceId: number, keyIds: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    if (keyIds.length === 0) return out;
+    const unique = [...new Set(keyIds)];
+    for (let i = 0; i < unique.length; i += 200) {
+      const { data, error } = await this.client
+        .from('wa_auth_keys')
+        .select('key_id, cipher_data')
+        .eq('instance_id', instanceId)
+        .in('key_id', unique.slice(i, i + 200));
+      if (error) throw new Error(error.message);
+      for (const r of data || []) {
+        out[String(r.key_id)] = String(r.cipher_data);
+      }
+    }
+    return out;
+  }
+
   async setAuthKeys(instanceId: number, entries: Record<string, string | null>): Promise<void> {
     const upserts: Array<{ instance_id: number; key_id: string; cipher_data: string; updated_at: string }> = [];
     const deletes: string[] = [];

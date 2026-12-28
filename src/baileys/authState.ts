@@ -56,19 +56,25 @@ export async function useEncryptedDbAuthState(
       keys: {
         get: async <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) => {
           const data: { [id: string]: SignalDataTypeMap[T] } = {};
-          await Promise.all(
-            ids.map(async (id) => {
-              let value = await readJson<SignalDataTypeMap[T]>(`${type}-${id}`);
+          if (ids.length === 0) return data;
+          // Single batched query instead of N individual SELECTs (slashes Supabase Log Ingestion!)
+          const keyIds = ids.map((id) => `${type}-${id}`);
+          const rows = await store.getAuthKeys(instanceId, keyIds);
+          for (const id of ids) {
+            const cipher = rows[`${type}-${id}`];
+            if (!cipher) continue;
+            try {
+              let value = JSON.parse(decryptString(cipher), BufferJSON.reviver) as SignalDataTypeMap[T];
               if (type === 'app-state-sync-key' && value) {
                 value = proto.Message.AppStateSyncKeyData.fromObject(
                   value as Record<string, unknown>
                 ) as unknown as SignalDataTypeMap[T];
               }
-              if (value) {
-                data[id] = value;
-              }
-            })
-          );
+              if (value) data[id] = value;
+            } catch (err) {
+              logger.warn({ instanceId, keyId: `${type}-${id}`, err }, 'Failed to decrypt/parse auth key');
+            }
+          }
           return data;
         },
         set: async (data) => {

@@ -936,5 +936,10 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     assert.equal(badRes.status, 400);
     const badGreen = await fetch(`${baseUrl}/waInstance${inst.id}/getStateInstance/%ZZ`);
     assert.equal(badGreen.status, 400);
+
+    // 5) Batched auth key lookup returns matching entries and omits missing keys
+    await store.setAuthKeys(inst.id, { 'session-1': 'enc1', 'session-2': 'enc2' });
+    const batch = await store.getAuthKeys(inst.id, ['session-1', 'session-2', 'missing-3']);
+    assert.deepEqual(batch, { 'session-1': 'enc1', 'session-2': 'enc2' });
   });
 });

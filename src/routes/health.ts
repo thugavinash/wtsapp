@@ -5,9 +5,9 @@ import type { DataStore } from '../store/types.js';
 export function createHealthRouter(store: DataStore): Router {
   const router = Router();
 
-  router.get('/', async (_req, res) => {
+  // Pure in-memory health response so uptime monitors (cron-job.org) burn 0 Supabase Log Ingestion/Egress!
+  router.get('/', (_req, res) => {
     const mem = process.memoryUsage();
-    const instances = await store.listInstances().catch(() => []);
     res.json({
       status: 'ok',
       service: 'pingbox-whatsapp-gateway',
@@ -17,10 +17,6 @@ export function createHealthRouter(store: DataStore): Router {
       memoryMb: {
         rss: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
         heapUsed: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
-      },
-      instances: {
-        total: instances.length,
-        authorized: instances.filter((i) => i.state === 'authorized').length,
       },
       timestamp: new Date().toISOString(),
     });

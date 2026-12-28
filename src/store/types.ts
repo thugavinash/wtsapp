@@ -44,6 +44,7 @@ export interface DataStore {
 
   // Encrypted Auth State (Baileys creds + signal keys)
   getAuthKey(instanceId: number, keyId: string): Promise<string | null>;
+  getAuthKeys(instanceId: number, keyIds: string[]): Promise<Record<string, string>>;
   setAuthKeys(instanceId: number, entries: Record<string, string | null>): Promise<void>;
   clearAuthKeys(instanceId: number): Promise<void>;
 

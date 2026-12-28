@@ -41,10 +41,10 @@ export class OutgoingQueueService {
       if (n > 0) logger.info({ recovered: n }, 'Recovered stuck processing queue jobs');
       void this.drain();
     }).catch(() => {});
-    // Idle safety poll every 60s (instead of 500ms!) — real sends wake precisely via scheduleWake()
+    // Idle safety poll every 5 min — real sends & retries wake precisely in 0-25ms via scheduleWake()
     this.timer = setInterval(() => {
       void this.drain();
-    }, 60_000);
+    }, 300_000);
   }
 
   stop(): void {
