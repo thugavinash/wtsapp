@@ -31,6 +31,7 @@ interface HomeViewProps {
   onNavigate: (view: ViewId) => void;
   onSelectInstance: (id: number) => void;
   onOpenAdd: () => void;
+  onOpenHealth: () => void;
   onDelayChange: (ms: number) => void;
   onDelayCommit: (ms: number) => void;
 }
@@ -61,6 +62,7 @@ export function HomeView({
   onNavigate,
   onSelectInstance,
   onOpenAdd,
+  onOpenHealth,
   onDelayChange,
   onDelayCommit,
 }: HomeViewProps) {
@@ -516,7 +518,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => onNavigate('scheduler')}
+              onClick={onOpenHealth}
               className="btn-secondary flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium"
             >
               Open Health &amp; DB Cleanup →

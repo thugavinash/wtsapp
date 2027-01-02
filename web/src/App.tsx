@@ -65,6 +65,7 @@ function DashboardSkeleton() {
 
 export function App() {
   const [view, setViewState] = useState<ViewId>(() => readHashView());
+  const [schedulerTab, setSchedulerTab] = useState<'jobs' | 'templates' | 'health'>('jobs');
   const [authNeeded, setAuthNeeded] = useState(false);
   const [requiresKey, setRequiresKey] = useState(false);
   const [adminInput, setAdminInput] = useState('');
@@ -397,7 +398,10 @@ export function App() {
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setView(id)}
+                  onClick={() => {
+                    if (id === 'scheduler') setSchedulerTab('jobs');
+                    setView(id);
+                  }}
                   className={`relative flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
                     active
                       ? 'text-[var(--accent-text)]'
@@ -628,9 +632,16 @@ export function App() {
               liveEvents={liveEvents}
               onCopyN8n={handleCopyN8n}
               onTestPing={() => void handleTestPing()}
-              onNavigate={setView}
+              onNavigate={(v) => {
+                if (v === 'scheduler') setSchedulerTab('jobs');
+                setView(v);
+              }}
               onSelectInstance={setSelectedId}
               onOpenAdd={() => setAddOpen(true)}
+              onOpenHealth={() => {
+                setSchedulerTab('health');
+                setView('scheduler');
+              }}
               onDelayChange={(ms) => {
                 if (!activeInstance) return;
                 setOverview({
@@ -684,6 +695,8 @@ export function App() {
               instances={overview.instances}
               activeInstance={activeInstance}
               overview={overview}
+              initialTab={schedulerTab}
+              onTabChange={setSchedulerTab}
               onSelectInstance={setSelectedId}
               onRefresh={() => void loadOverview()}
               onNotify={notify}
@@ -725,6 +738,7 @@ export function App() {
               key={id}
               type="button"
               onClick={() => {
+                if (id === 'scheduler') setSchedulerTab('jobs');
                 setView(id);
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}

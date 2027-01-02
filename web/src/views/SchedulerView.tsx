@@ -21,6 +21,8 @@ export function SchedulerView({
   instances,
   activeInstance,
   overview,
+  initialTab = 'jobs',
+  onTabChange,
   onSelectInstance,
   onRefresh,
   onNotify,
@@ -28,11 +30,20 @@ export function SchedulerView({
   instances: WaInstance[];
   activeInstance: WaInstance | null;
   overview: OverviewResponse;
+  initialTab?: TabId;
+  onTabChange?: (tab: TabId) => void;
   onSelectInstance: (id: number) => void;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }) {
-  const [tab, setTab] = useState<TabId>('jobs');
+  const [tab, setTabState] = useState<TabId>(initialTab);
+  const setTab = (next: TabId) => {
+    setTabState(next);
+    onTabChange?.(next);
+  };
+  useEffect(() => {
+    setTabState(initialTab);
+  }, [initialTab]);
   const [jobs, setJobs] = useState<ScheduledJob[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [runningId, setRunningId] = useState<number | null>(null);
