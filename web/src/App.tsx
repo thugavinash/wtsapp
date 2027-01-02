@@ -1,5 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { motion, MotionConfig } from 'framer-motion';
 import {
+  CalendarClock,
   LayoutGrid,
   Lock,
   LogOut,
@@ -16,19 +18,21 @@ import { CommandPalette, type CmdAction } from './components/CommandPalette';
 import type { LiveEvent, OverviewResponse, ViewId } from './types';
 import { ApiDocsView } from './views/ApiDocsView';
 import { AutomationView } from './views/AutomationView';
-import { ChatsView } from './views/ChatsView';
+import { ChatsView, type ActiveBurstMap } from './views/ChatsView';
 import { HomeView } from './views/HomeView';
 import { NumbersView } from './views/NumbersView';
+import { SchedulerView } from './views/SchedulerView';
 
 const NAV_ITEMS: Array<{ id: ViewId; label: string; short: string; Icon: typeof LayoutGrid }> = [
   { id: 'home', label: 'Home', short: 'Home', Icon: LayoutGrid },
   { id: 'chats', label: 'Chats', short: 'Chats', Icon: MessageSquare },
   { id: 'automation', label: 'Automation', short: 'n8n', Icon: Webhook },
+  { id: 'scheduler', label: 'Scheduler', short: 'Jobs', Icon: CalendarClock },
   { id: 'numbers', label: 'Numbers', short: 'Numbers', Icon: Smartphone },
   { id: 'api', label: 'API Docs', short: 'API', Icon: Terminal },
 ];
 
-const VALID_VIEWS = new Set<ViewId>(['home', 'numbers', 'automation', 'api', 'chats']);
+const VALID_VIEWS = new Set<ViewId>(['home', 'numbers', 'automation', 'scheduler', 'api', 'chats']);
 
 function readHashView(): ViewId {
   const h = window.location.hash.replace(/^#\/?/, '').trim() as ViewId;
@@ -69,6 +73,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
+  const [activeBursts, setActiveBursts] = useState<ActiveBurstMap>({});
   const [msgSeq, setMsgSeq] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -141,6 +146,22 @@ export function App() {
     es.onmessage = (ev) => {
       try {
         const evt = JSON.parse(ev.data) as LiveEvent;
+        if (evt.type === 'burst' && evt.payload && typeof evt.payload.chatId === 'string') {
+          const cid = evt.payload.chatId;
+          const waitMs = Number(evt.payload.waitMs || 4000);
+          const expiresAt = Number(evt.payload.expiresAt || Date.now() + waitMs);
+          const count = Number(evt.payload.count || 1);
+          setActiveBursts((prev) => ({ ...prev, [cid]: { count, waitMs, expiresAt } }));
+          window.setTimeout(() => {
+            setActiveBursts((prev) => {
+              const cur = prev[cid];
+              if (!cur || cur.expiresAt > Date.now() + 50) return prev;
+              const next = { ...prev };
+              delete next[cid];
+              return next;
+            });
+          }, waitMs + 250);
+        }
         setLiveEvents((prev) => [evt, ...prev].slice(0, 40));
         if (evt.type === 'state') void loadOverview();
         if (evt.type === 'message' || evt.tag === 'IN' || evt.tag === 'OUT') {
@@ -257,6 +278,7 @@ export function App() {
       { label: 'Home Overview', group: 'Navigate', run: () => setView('home') },
       { label: 'Chats Inbox', group: 'Navigate', run: () => setView('chats') },
       { label: 'n8n Automation & Chat Filter', group: 'Navigate', run: () => setView('automation') },
+      { label: 'Scheduler, Templates & Health', group: 'Navigate', run: () => setView('scheduler') },
       { label: 'WhatsApp Numbers', group: 'Navigate', run: () => setView('numbers') },
       { label: 'API Docs & Tester', group: 'Navigate', run: () => setView('api') },
       { label: 'Add new WhatsApp number', group: 'Action', run: () => setAddOpen(true) },
@@ -310,6 +332,7 @@ export function App() {
   const isChats = view === 'chats';
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] md:flex">
       {/* Full Labeled Desktop Sidebar (240px) */}
       <aside className="hidden w-[240px] shrink-0 flex-col justify-between border-r border-[var(--border)] bg-[var(--sidebar)] md:sticky md:top-0 md:flex md:h-screen">
@@ -357,6 +380,8 @@ export function App() {
               const badge =
                 id === 'numbers' && overview
                   ? overview.instances.length
+                  : id === 'scheduler' && overview && (overview.schedulerCount || 0) > 0
+                  ? overview.schedulerCount || 0
                   : id === 'chats' && overview && overview.stats.pendingQueueCount > 0
                   ? overview.stats.pendingQueueCount
                   : null;
@@ -367,20 +392,31 @@ export function App() {
                   onClick={() => setView(id)}
                   className={`relative flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
                     active
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                      : 'text-[var(--fg-secondary)] hover:bg-white/[0.05] hover:text-[var(--fg)]'
+                      ? 'text-[var(--accent-text)]'
+                      : 'text-[var(--fg-secondary)] hover:bg-white/[0.04] hover:text-[var(--fg)]'
                   }`}
                 >
                   {active && (
-                    <span className="absolute left-0 h-5 w-[3px] rounded-r-full bg-[var(--accent)]" />
+                    <motion.span
+                      layoutId="sidebar-nav-pill"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute inset-0 rounded-xl bg-[var(--accent-soft)]"
+                    />
                   )}
-                  <span className="flex items-center gap-3">
+                  {active && (
+                    <motion.span
+                      layoutId="sidebar-nav-bar"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute left-0 h-5 w-[3px] rounded-r-full bg-[var(--accent)]"
+                    />
+                  )}
+                  <span className="relative z-10 flex items-center gap-3">
                     <Icon className="h-[18px] w-[18px] shrink-0" />
                     <span>{label}</span>
                   </span>
                   {badge !== null && (
                     <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                      className={`relative z-10 rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
                         active
                           ? 'bg-[var(--accent)]/20 text-[var(--accent-text)]'
                           : 'bg-white/[0.06] text-[var(--muted)]'
@@ -601,6 +637,15 @@ export function App() {
               onRefresh={() => void loadOverview()}
               onNotify={notify}
             />
+          ) : view === 'scheduler' ? (
+            <SchedulerView
+              instances={overview.instances}
+              activeInstance={activeInstance}
+              overview={overview}
+              onSelectInstance={setSelectedId}
+              onRefresh={() => void loadOverview()}
+              onNotify={notify}
+            />
           ) : view === 'api' ? (
             <ApiDocsView
               instances={overview.instances}
@@ -614,6 +659,7 @@ export function App() {
               instances={overview.instances}
               activeInstance={activeInstance}
               liveMessageSeq={msgSeq}
+              activeBursts={activeBursts}
               onSelectInstance={setSelectedId}
               onOpenAutomation={() => setView('automation')}
               onRefresh={() => void loadOverview()}
@@ -644,7 +690,11 @@ export function App() {
               }`}
             >
               {active && (
-                <span className="absolute inset-x-3 top-0 h-[2.5px] rounded-b-full bg-[var(--accent)]" />
+                <motion.span
+                  layoutId="mobile-nav-indicator"
+                  transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                  className="absolute inset-x-2.5 top-0 h-[2.5px] rounded-b-full bg-[var(--accent)]"
+                />
               )}
               <Icon className="h-5 w-5 shrink-0" />
               <span className="leading-none">{short}</span>
@@ -742,5 +792,6 @@ export function App() {
         </div>
       )}
     </div>
+    </MotionConfig>
   );
 }

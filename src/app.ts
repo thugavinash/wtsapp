@@ -12,6 +12,7 @@ import { createPartnerApiMiddleware } from './routes/partnerApi.js';
 import { AuditLogService } from './services/audit.js';
 import type { OutgoingQueueService } from './services/queue.js';
 import { RateLimiter } from './services/rateLimit.js';
+import type { SchedulerService } from './services/scheduler.js';
 import type { WebhookService } from './services/webhooks.js';
 import type { DataStore } from './store/types.js';
 
@@ -20,6 +21,7 @@ export interface AppContext {
   baileys: BaileysManager;
   webhooks: WebhookService;
   queue: OutgoingQueueService;
+  scheduler?: SchedulerService;
   audit?: AuditLogService;
 }
 
@@ -111,6 +113,7 @@ export function createApp(ctx: AppContext) {
       baileys: ctx.baileys,
       webhooks: ctx.webhooks,
       queue: ctx.queue,
+      scheduler: ctx.scheduler,
       audit,
     })
   );

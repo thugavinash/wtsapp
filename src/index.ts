@@ -7,6 +7,7 @@ import { safeEqual } from './crypto.js';
 import { logger } from './logger.js';
 import { AuditLogService } from './services/audit.js';
 import { OutgoingQueueService } from './services/queue.js';
+import { SchedulerService } from './services/scheduler.js';
 import { WebhookService } from './services/webhooks.js';
 import { createStore } from './store/index.js';
 
@@ -20,8 +21,9 @@ async function main() {
   const webhooks = new WebhookService(store);
   const baileys = new BaileysManager(store, webhooks);
   const queue = new OutgoingQueueService(store, baileys, webhooks);
+  const scheduler = new SchedulerService(store, queue, webhooks);
 
-  const app = createApp({ store, baileys, webhooks, queue, audit });
+  const app = createApp({ store, baileys, webhooks, queue, scheduler, audit });
   const server = http.createServer(app);
 
   // Green-API compatible WebSocket QR stream: WSS /waInstance{id}/scanqrcode/{token}
@@ -62,6 +64,7 @@ async function main() {
 
   webhooks.start();
   queue.start();
+  scheduler.start();
 
   server.listen(config.port, () => {
     logger.info(
@@ -84,6 +87,7 @@ async function main() {
     logger.info({ sig }, 'Shutting down gracefully...');
     webhooks.stop();
     queue.stop();
+    scheduler.stop();
     await baileys.shutdownAll();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(1), 8000).unref();

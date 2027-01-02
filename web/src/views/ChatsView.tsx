@@ -1,4 +1,5 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertCircle,
   ArrowLeft,
@@ -10,17 +11,23 @@ import {
   MessageSquare,
   PanelRight,
   Pause,
+  Pin,
+  PinOff,
   Play,
   Plus,
   Search,
   Send,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { BurstRing, ImageLightbox, VoiceWaveformPlayer } from '../components/MotionPrimitives';
 import type { ChatMessage, ChatSummary, QueueJob, WaInstance } from '../types';
+
+export type ActiveBurstMap = Record<string, { count: number; waitMs: number; expiresAt: number }>;
 
 function isChannelId(chatId: string): boolean {
   return chatId.endsWith('@newsletter');
@@ -168,10 +175,20 @@ function ChatAvatar({
   );
 }
 
+function readStoredWidth(key: string, fallback: number): number {
+  try {
+    const n = Number(localStorage.getItem(key));
+    return Number.isFinite(n) && n >= 220 && n <= 480 ? n : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export function ChatsView({
   instances,
   activeInstance,
   liveMessageSeq = 0,
+  activeBursts = {},
   onSelectInstance,
   onOpenAutomation,
   onRefresh,
@@ -180,6 +197,7 @@ export function ChatsView({
   instances: WaInstance[];
   activeInstance: WaInstance | null;
   liveMessageSeq?: number;
+  activeBursts?: ActiveBurstMap;
   onSelectInstance: (id: number) => void;
   onOpenAutomation: () => void;
   onRefresh: () => void;
@@ -198,11 +216,48 @@ export function ChatsView({
   const [showNewChat, setShowNewChat] = useState(false);
   const [newChatId, setNewChatId] = useState('');
   const [draftMsg, setDraftMsg] = useState('');
+  const [lightbox, setLightbox] = useState<{ src: string; name?: string } | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+
+  // Drag-resizable desktop pane widths
+  const [listWidth, setListWidth] = useState(() => readStoredWidth('pb_chat_list_w', 308));
+  const [inspectorWidth, setInspectorWidth] = useState(() => readStoredWidth('pb_chat_insp_w', 278));
+  const [draggingPane, setDraggingPane] = useState<'list' | 'inspector' | null>(null);
+
   const threadRef = useRef<HTMLDivElement | null>(null);
   const activeChatIdRef = useRef(activeChatId);
   activeChatIdRef.current = activeChatId;
 
   const isAuth = activeInstance?.state === 'authorized';
+  const pinnedSet = useMemo(() => new Set(activeInstance?.settings.pinnedChats || []), [activeInstance?.settings.pinnedChats]);
+  const quickReplies = activeInstance?.settings.quickReplies || [];
+
+  const startResize = (which: 'list' | 'inspector', e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDraggingPane(which);
+    const startX = e.clientX;
+    const startW = which === 'list' ? listWidth : inspectorWidth;
+    const onMove = (ev: PointerEvent) => {
+      const delta = ev.clientX - startX;
+      if (which === 'list') {
+        const next = Math.max(250, Math.min(440, startW + delta));
+        setListWidth(next);
+        try { localStorage.setItem('pb_chat_list_w', String(next)); } catch { /* ignore */ }
+      } else {
+        const next = Math.max(240, Math.min(390, startW - delta));
+        setInspectorWidth(next);
+        try { localStorage.setItem('pb_chat_insp_w', String(next)); } catch { /* ignore */ }
+      }
+    };
+    const onUp = () => {
+      setDraggingPane(null);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const loadData = useCallback(async () => {
     if (!activeInstance) return;
@@ -219,7 +274,6 @@ export function ChatsView({
     if (!currentChat && firstActive && window.innerWidth >= 1024) setActiveChatId(firstActive.chatId);
   }, [activeInstance?.id]);
 
-  // Initial load + gentle 30s safety poll (paused when tab hidden — SSE handles instant updates!)
   useEffect(() => {
     setChats([]);
     setQueueJobs([]);
@@ -238,7 +292,6 @@ export function ChatsView({
     };
   }, [activeInstance?.id, loadData]);
 
-  // Debounced refresh on SSE incoming/outgoing message events
   useEffect(() => {
     if (liveMessageSeq <= 0) return;
     const t = window.setTimeout(() => void loadData(), 400);
@@ -248,8 +301,10 @@ export function ChatsView({
   useEffect(() => {
     if (!activeInstance || !activeChatId) {
       setMessages([]);
+      setNoteDraft('');
       return;
     }
+    setNoteDraft(activeInstance.settings.contactNotes?.[activeChatId] || '');
     void api.listChatMessages(activeInstance.id, activeChatId).then(setMessages).catch(() => {});
     if (activeInstance.state === 'authorized') {
       void api.markChatRead(activeInstance.id, activeChatId).catch(() => {});
@@ -281,7 +336,7 @@ export function ChatsView({
 
   const filteredChats = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return chats.filter((c) => {
+    const list = chats.filter((c) => {
       const isChan = isChannelId(c.chatId);
       if (q) {
         return (
@@ -298,7 +353,19 @@ export function ChatsView({
       if (chatFilter === 'groups' && !c.isGroup) return false;
       return true;
     });
-  }, [chats, search, chatFilter]);
+    // Float pinned favorite chats to the top!
+    return [...list].sort((a, b) => {
+      const ap = pinnedSet.has(a.chatId) ? 1 : 0;
+      const bp = pinnedSet.has(b.chatId) ? 1 : 0;
+      return bp - ap;
+    });
+  }, [chats, search, chatFilter, pinnedSet]);
+
+  const matchingQuickReplies = useMemo(() => {
+    if (!draftMsg.startsWith('/')) return [];
+    const q = draftMsg.trim().toLowerCase();
+    return quickReplies.filter((r) => r.shortcut.startsWith(q) || q === '/');
+  }, [draftMsg, quickReplies]);
 
   const activeChatSummary = useMemo(
     () => chats.find((c) => c.chatId === activeChatId) || null,
@@ -320,7 +387,6 @@ export function ChatsView({
     if (!target || !text) return;
 
     const resolvedId = target.includes('@') ? target : `${target.replace(/\D/g, '')}@c.us`;
-    // Optimistic bubble for instant 0ms chat feel
     const optimisticId = `tmp_${Date.now()}`;
     const optimistic: ChatMessage = {
       messageId: optimisticId,
@@ -372,6 +438,31 @@ export function ChatsView({
     }
   };
 
+  const handleTogglePin = async (chatId: string) => {
+    const nextPinned = !pinnedSet.has(chatId);
+    try {
+      await api.updateChatMeta(activeInstance.id, chatId, { pinned: nextPinned });
+      onNotify(nextPinned ? 'Pinned chat to top' : 'Unpinned chat');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Pin failed');
+    }
+  };
+
+  const handleSaveAiNote = async () => {
+    if (!activeChatId) return;
+    setSavingNote(true);
+    try {
+      await api.updateChatMeta(activeInstance.id, activeChatId, { aiNote: noteDraft });
+      onNotify(noteDraft.trim() ? 'Saved AI note (sent to n8n webhook)' : 'Cleared AI note');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed saving AI note');
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
   const autoMode = activeInstance.settings.automationMode || 'all';
   const allowList = activeInstance.settings.automationAllowlist || [];
   const blockList = activeInstance.settings.automationBlocklist || [];
@@ -379,13 +470,14 @@ export function ChatsView({
   const activeIsPaused = activeChatId ? isChatPausedNow(activeInstance, activeChatId) : false;
   const activeIsAllowed = activeChatId ? allowList.includes(activeChatId) : false;
   const activeIsBlocked = activeChatId ? blockList.includes(activeChatId) : false;
+  const activeIsPinned = activeChatId ? pinnedSet.has(activeChatId) : false;
   const activeDisplayName =
     activeChatSummary?.name || (activeChatId ? formatCleanPhone(activeChatId) : 'Select a chat');
   const isGroupActive = activeChatId.endsWith('@g.us');
   const isChannelActive = isChannelId(activeChatId);
 
   const InspectorContent = (
-    <div className="flex h-full flex-col gap-4 overflow-y-auto p-4 text-xs">
+    <div className="flex h-full flex-col gap-3.5 overflow-y-auto p-4 text-xs">
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
           AI Controls
@@ -425,53 +517,93 @@ export function ChatsView({
                 : formatCleanPhone(activeChatId)}
             </div>
           </div>
-          {activeAuto && (
-            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] ${activeAuto.cls}`}>
-              <span className={`h-1.5 w-1.5 rounded-full ${activeAuto.dot}`} />
-              {activeAuto.label}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            {activeAuto && (
+              <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] ${activeAuto.cls}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${activeAuto.dot}`} />
+                {activeAuto.label}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleTogglePin(activeChatId)}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[10px] transition ${
+                activeIsPinned ? 'badge-ok' : 'badge-neutral hover:text-[var(--fg)]'
+              }`}
+            >
+              {activeIsPinned ? <PinOff className="h-2.5 w-2.5" /> : <Pin className="h-2.5 w-2.5" />}
+              {activeIsPinned ? 'Pinned' : 'Pin'}
+            </button>
+          </div>
         </div>
       )}
 
       {activeChatId && !isChannelActive && (
-        <div className="surface-inset space-y-2 rounded-xl p-3">
-          <div className="text-[11px] font-medium text-[var(--muted)]">This Conversation</div>
-          {autoMode === 'allowlist' ? (
+        <>
+          <div className="surface-inset space-y-2 rounded-xl p-3">
+            <div className="text-[11px] font-medium text-[var(--muted)]">This Conversation</div>
+            {autoMode === 'allowlist' ? (
+              <button
+                type="button"
+                onClick={() => void toggleAuto(activeChatId, activeIsAllowed ? 'removeAllow' : 'allow')}
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
+                  activeIsAllowed ? 'badge-ok' : 'btn-primary'
+                }`}
+              >
+                {activeIsAllowed ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                {activeIsAllowed ? 'AI Allowed (Remove)' : 'Allow AI'}
+              </button>
+            ) : autoMode === 'blocklist' ? (
+              <button
+                type="button"
+                onClick={() => void toggleAuto(activeChatId, activeIsBlocked ? 'removeBlock' : 'block')}
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
+                  activeIsBlocked ? 'btn-primary' : 'btn-danger'
+                }`}
+              >
+                {activeIsBlocked ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                {activeIsBlocked ? 'Unblock AI' : 'Block AI'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void toggleAuto(activeChatId, activeIsPaused ? 'resume' : 'pause')}
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
+                  activeIsPaused ? 'btn-primary' : 'btn-secondary'
+                }`}
+              >
+                {activeIsPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                {activeIsPaused ? 'Resume AI now' : 'Pause AI'}
+              </button>
+            )}
+          </div>
+
+          {/* Per-Contact AI Note — sent as senderData.aiNote to n8n */}
+          <div className="surface-inset space-y-2 rounded-xl p-3">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)]">
+                <Sparkles className="h-3 w-3 text-[var(--accent-text)]" />
+                Contact AI Note
+              </span>
+              <span className="font-mono text-[10px] text-[var(--muted)]">aiNote</span>
+            </div>
+            <textarea
+              rows={3}
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              placeholder='e.g. "Best friend — casual" or "Senior — polite, no bro"'
+              className="input-field w-full rounded-lg px-2.5 py-1.5 text-[11px]"
+            />
             <button
               type="button"
-              onClick={() => void toggleAuto(activeChatId, activeIsAllowed ? 'removeAllow' : 'allow')}
-              className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-                activeIsAllowed ? 'badge-ok' : 'btn-primary'
-              }`}
+              disabled={savingNote}
+              onClick={() => void handleSaveAiNote()}
+              className="btn-secondary w-full rounded-lg py-1.5 text-[11px] font-medium"
             >
-              {activeIsAllowed ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-              {activeIsAllowed ? 'AI Allowed (Tap to remove)' : 'Allow AI for this chat'}
+              {savingNote ? 'Saving...' : 'Save AI Note'}
             </button>
-          ) : autoMode === 'blocklist' ? (
-            <button
-              type="button"
-              onClick={() => void toggleAuto(activeChatId, activeIsBlocked ? 'removeBlock' : 'block')}
-              className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-                activeIsBlocked ? 'btn-primary' : 'btn-danger'
-              }`}
-            >
-              {activeIsBlocked ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-              {activeIsBlocked ? 'Unblock AI' : 'Block AI'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void toggleAuto(activeChatId, activeIsPaused ? 'resume' : 'pause')}
-              className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-                activeIsPaused ? 'btn-primary' : 'btn-secondary'
-              }`}
-            >
-              {activeIsPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-              {activeIsPaused ? 'Resume AI now' : 'Pause AI'}
-            </button>
-          )}
-        </div>
+          </div>
+        </>
       )}
 
       {isChannelActive && (
@@ -480,7 +612,7 @@ export function ChatsView({
         </div>
       )}
 
-      <div className="surface-inset space-y-2.5 rounded-xl p-3">
+      <div className="surface-inset space-y-2 rounded-xl p-3">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-medium text-[var(--muted)]">Bot Mode</span>
           <span className="font-mono text-[11px] text-[var(--fg)]">
@@ -495,20 +627,6 @@ export function ChatsView({
           <span className="text-[11px] font-medium text-[var(--muted)]">n8n Webhook</span>
           <span className={`font-mono text-[11px] ${activeInstance.settings.webhookUrl ? 'text-[var(--accent-text)]' : 'text-[var(--muted)]'}`}>
             {activeInstance.settings.webhookUrl ? 'Active' : 'Not set'}
-          </span>
-        </div>
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[var(--muted)]">Ignore Groups</span>
-          <span className="font-mono text-[11px] text-[var(--fg-secondary)]">
-            {activeInstance.settings.ignoreGroups === 'yes' ? 'ON' : 'OFF'}
-          </span>
-        </div>
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[var(--muted)]">Auto-pause</span>
-          <span className="font-mono text-[11px] text-[var(--fg-secondary)]">
-            {activeInstance.settings.autoPauseOnManualReply === 'yes'
-              ? `${activeInstance.settings.autoPauseDurationMinutes || 30}m`
-              : 'OFF'}
           </span>
         </div>
         <div className="flex items-center justify-between">
@@ -537,13 +655,13 @@ export function ChatsView({
     <div className="flex h-[calc(100dvh-122px)] min-h-[480px] flex-col overflow-hidden bg-[var(--card)] sm:rounded-xl sm:border sm:border-[var(--border)] md:h-[calc(100dvh-80px)]">
       {paneTab === 'chats' ? (
         <div className="flex min-h-0 flex-1">
-          {/* PANE 1: Clean Conversation List */}
+          {/* PANE 1: Resizable Conversation List */}
           <div
-            className={`min-h-0 w-full flex-col border-r border-[var(--border)] bg-[var(--sidebar)] lg:flex lg:w-[300px] lg:shrink-0 ${
+            style={{ '--list-w': `${listWidth}px` } as React.CSSProperties}
+            className={`min-h-0 w-full flex-col border-r border-[var(--border)] bg-[var(--sidebar)] lg:flex lg:w-[var(--list-w)] lg:shrink-0 ${
               activeChatId ? 'hidden' : 'flex'
             }`}
           >
-            {/* Compact List Header */}
             <div className="space-y-2.5 border-b border-[var(--border)] p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="surface-inset inline-flex rounded-lg p-0.5 text-[11px]">
@@ -643,24 +761,31 @@ export function ChatsView({
                   { id: 'groups', label: 'Groups' },
                   ...(channelCount > 0 ? [{ id: 'channels' as const, label: `Channels (${channelCount})` }] : []),
                   { id: 'contacts', label: `Contacts (${contactOnlyCount})` },
-                ] as Array<{ id: 'all' | 'direct' | 'groups' | 'channels' | 'contacts'; label: string }>).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setChatFilter(tab.id)}
-                    className={`shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                      chatFilter === tab.id
-                        ? 'bg-white/[0.09] text-[var(--fg)]'
-                        : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+                ] as Array<{ id: 'all' | 'direct' | 'groups' | 'channels' | 'contacts'; label: string }>).map((tab) => {
+                  const active = chatFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setChatFilter(tab.id)}
+                      className={`relative shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                        active ? 'text-[var(--fg)]' : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="chats-filter-pill"
+                          transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                          className="absolute inset-0 rounded-md bg-white/[0.09]"
+                        />
+                      )}
+                      <span className="relative z-10">{tab.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            {/* Clean Calm Chat Rows (no button clutter!) */}
             <div className="flex-1 overflow-y-auto p-1.5">
               {filteredChats.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 px-5 py-16 text-center">
@@ -681,6 +806,8 @@ export function ChatsView({
                     const st = getChatAutoStatus(activeInstance, c.chatId);
                     const isChan = isChannelId(c.chatId);
                     const selected = c.chatId === activeChatId;
+                    const pinned = pinnedSet.has(c.chatId);
+                    const burst = activeBursts[c.chatId];
                     const displayName =
                       c.name.startsWith('+') && c.chatId.endsWith('@c.us')
                         ? formatCleanPhone(c.chatId)
@@ -703,12 +830,9 @@ export function ChatsView({
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
-                            <span
-                              className={`truncate text-[13px] font-medium ${
-                                selected ? 'text-[var(--fg)]' : 'text-[var(--fg)]'
-                              }`}
-                            >
-                              {displayName}
+                            <span className="flex min-w-0 items-center gap-1 truncate text-[13px] font-medium text-[var(--fg)]">
+                              {pinned && <Pin className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />}
+                              <span className="truncate">{displayName}</span>
                             </span>
                             <span className="shrink-0 font-mono text-[10px] text-[var(--muted)]">
                               {formatListTime(c.lastTimestampSec)}
@@ -716,14 +840,24 @@ export function ChatsView({
                           </div>
                           <div className="mt-0.5 flex items-center justify-between gap-1.5">
                             <span className="truncate text-xs text-[var(--muted)]">
-                              {c.messageCount > 0 && c.lastDirection === 'outgoing' ? 'You: ' : ''}
-                              {c.lastMessage}
+                              {burst
+                                ? `Buffering ${burst.count} msg${burst.count > 1 ? 's' : ''}...`
+                                : `${c.messageCount > 0 && c.lastDirection === 'outgoing' ? 'You: ' : ''}${c.lastMessage}`}
                             </span>
-                            {!st.quiet && !isChan && (
-                              <span
-                                className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`}
-                                title={st.label}
+                            {burst ? (
+                              <BurstRing
+                                expiresAt={burst.expiresAt}
+                                durationMs={burst.waitMs}
+                                count={burst.count}
                               />
+                            ) : (
+                              !st.quiet &&
+                              !isChan && (
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`}
+                                  title={st.label}
+                                />
+                              )
                             )}
                           </div>
                         </div>
@@ -746,13 +880,21 @@ export function ChatsView({
             </div>
           </div>
 
+          {/* Drag handle: List <-> Thread */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            data-dragging={draggingPane === 'list'}
+            onPointerDown={(e) => startResize('list', e)}
+            className="resize-handle hidden shrink-0 lg:block"
+          />
+
           {/* PANE 2: Pure Live WhatsApp Thread */}
           <div
             className={`min-h-0 flex-1 flex-col bg-[var(--bg)] ${
               activeChatId ? 'flex' : 'hidden lg:flex'
             }`}
           >
-            {/* Thread Header */}
             <div className="flex h-[56px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--card)] px-3 sm:px-4">
               <div className="flex min-w-0 items-center gap-2.5">
                 {activeChatId && (
@@ -775,8 +917,9 @@ export function ChatsView({
                   />
                 )}
                 <div className="min-w-0">
-                  <div className="truncate text-[13px] font-semibold text-[var(--fg)]">
-                    {activeDisplayName}
+                  <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-[var(--fg)]">
+                    {activeIsPinned && <Pin className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />}
+                    <span className="truncate">{activeDisplayName}</span>
                   </div>
                   <div className="truncate font-mono text-[11px] text-[var(--muted)]">
                     {activeChatId
@@ -815,7 +958,6 @@ export function ChatsView({
               )}
             </div>
 
-            {/* Messages */}
             <div ref={threadRef} className="chat-wallpaper flex-1 space-y-1.5 overflow-y-auto px-3 py-4 sm:px-6">
               {messages.length === 0 ? (
                 <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center text-xs text-[var(--muted)]">
@@ -834,6 +976,7 @@ export function ChatsView({
                   const isOut = m.direction === 'outgoing';
                   const mediaUrl = m.mediaUrl ? api.mediaSrc(activeInstance.id, m.mediaUrl) : null;
                   const isImg = Boolean(mediaUrl && m.mediaMime?.startsWith('image/'));
+                  const isAudio = Boolean(mediaUrl && (m.mediaMime?.startsWith('audio/') || m.messageType === 'audioMessage'));
 
                   return (
                     <div key={m.messageId}>
@@ -844,9 +987,14 @@ export function ChatsView({
                           </span>
                         </div>
                       )}
-                      <div className={`flex ${isOut ? 'justify-end' : 'justify-start'}`}>
+                      <motion.div
+                        initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                        className={`flex ${isOut ? 'justify-end' : 'justify-start'}`}
+                      >
                         <div
-                          className={`max-w-[85%] space-y-1 rounded-2xl px-3.5 py-2 text-[13px] leading-snug sm:max-w-[68%] ${
+                          className={`max-w-[85%] space-y-1.5 rounded-2xl px-3.5 py-2 text-[13px] leading-snug sm:max-w-[68%] ${
                             isOut
                               ? 'rounded-br-sm border border-[var(--bubble-out-border)] bg-[var(--bubble-out-bg)] text-[var(--bubble-out-fg)]'
                               : 'rounded-bl-sm bg-[var(--elevated)] text-[var(--fg)]'
@@ -858,13 +1006,23 @@ export function ChatsView({
                             </div>
                           )}
                           {isImg && mediaUrl && (
-                            <img
-                              src={mediaUrl}
-                              alt={m.mediaName || 'WhatsApp image'}
-                              className="max-h-64 rounded-xl object-cover"
-                            />
+                            <button
+                              type="button"
+                              onClick={() => setLightbox({ src: mediaUrl, name: m.mediaName || undefined })}
+                              className="block overflow-hidden rounded-xl transition hover:opacity-90"
+                              aria-label="Open image lightbox"
+                            >
+                              <img
+                                src={mediaUrl}
+                                alt={m.mediaName || 'WhatsApp image'}
+                                className="max-h-64 rounded-xl object-cover"
+                              />
+                            </button>
                           )}
-                          {mediaUrl && !isImg && (
+                          {isAudio && mediaUrl && (
+                            <VoiceWaveformPlayer src={mediaUrl} isOut={isOut} />
+                          )}
+                          {mediaUrl && !isImg && !isAudio && (
                             <a
                               href={mediaUrl}
                               target="_blank"
@@ -875,7 +1033,7 @@ export function ChatsView({
                               {m.mediaName || 'Download attachment'}
                             </a>
                           )}
-                          {m.textContent && (
+                          {m.textContent && (!isAudio || m.textContent !== '[audio]') && (
                             <div className="whitespace-pre-wrap break-words">{m.textContent}</div>
                           )}
                           <div
@@ -887,52 +1045,93 @@ export function ChatsView({
                             {isOut && <MessageTick status={m.status} />}
                           </div>
                         </div>
-                      </div>
+                      </motion.div>
                     </div>
                   );
                 })
               )}
             </div>
 
-            {/* Clean Rounded Composer */}
-            <form
-              onSubmit={handleSend}
-              className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] bg-[var(--card)] px-3 py-2.5 sm:px-4"
-            >
-              <input
-                value={draftMsg}
-                onChange={(e) => setDraftMsg(e.target.value)}
-                placeholder={
-                  !activeChatId
-                    ? 'Select a chat first...'
-                    : isAuth
-                    ? `Message ${activeDisplayName}...`
-                    : 'Scan QR in Numbers to send messages'
-                }
-                disabled={!activeChatId && !newChatId}
-                className="input-field flex-1 rounded-full px-4 py-2 text-[13px] disabled:opacity-40"
-              />
-              <button
-                type="submit"
-                disabled={!draftMsg.trim() || (!activeChatId && !newChatId)}
-                className="btn-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-full sm:w-auto sm:gap-1.5 sm:px-4"
-                aria-label="Send message"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span className="hidden text-xs sm:inline">Send</span>
-              </button>
-            </form>
+            {/* Composer + Quick Reply `/` Popup */}
+            <div className="relative shrink-0 border-t border-[var(--border)] bg-[var(--card)] px-3 py-2.5 sm:px-4">
+              <AnimatePresence>
+                {matchingQuickReplies.length > 0 && activeChatId && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 4 }}
+                    transition={{ duration: 0.14 }}
+                    className="panel absolute bottom-full left-3 right-3 z-20 mb-2 max-h-48 overflow-y-auto rounded-xl p-1.5 shadow-2xl sm:left-4 sm:right-auto sm:w-96"
+                  >
+                    <div className="px-2 py-1 font-mono text-[10px] text-[var(--muted)]">
+                      Quick Replies (manage in Scheduler)
+                    </div>
+                    {matchingQuickReplies.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => setDraftMsg(tpl.text)}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition hover:bg-[var(--accent-soft)]"
+                      >
+                        <span className="shrink-0 font-mono font-semibold text-[var(--accent-text)]">
+                          {tpl.shortcut}
+                        </span>
+                        <span className="truncate text-[var(--fg-secondary)]">{tpl.text}</span>
+                      </button>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <form onSubmit={handleSend} className="flex items-center gap-2">
+                <input
+                  value={draftMsg}
+                  onChange={(e) => setDraftMsg(e.target.value)}
+                  placeholder={
+                    !activeChatId
+                      ? 'Select a chat first...'
+                      : isAuth
+                      ? `Message ${activeDisplayName}... (type / for shortcuts)`
+                      : 'Scan QR in Numbers to send messages'
+                  }
+                  disabled={!activeChatId && !newChatId}
+                  className="input-field flex-1 rounded-full px-4 py-2 text-[13px] disabled:opacity-40"
+                />
+                <button
+                  type="submit"
+                  disabled={!draftMsg.trim() || (!activeChatId && !newChatId)}
+                  className="btn-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-full sm:w-auto sm:gap-1.5 sm:px-4"
+                  aria-label="Send message"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span className="hidden text-xs sm:inline">Send</span>
+                </button>
+              </form>
+            </div>
           </div>
 
-          {/* PANE 3: Desktop Right AI Control Sidecar */}
+          {/* Drag handle: Thread <-> Inspector */}
           {showInspector && (
-            <aside className="hidden w-[272px] shrink-0 border-l border-[var(--border)] bg-[var(--sidebar)] xl:flex xl:flex-col">
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              data-dragging={draggingPane === 'inspector'}
+              onPointerDown={(e) => startResize('inspector', e)}
+              className="resize-handle hidden shrink-0 xl:block"
+            />
+          )}
+
+          {/* PANE 3: Resizable Desktop Right AI Control Sidecar */}
+          {showInspector && (
+            <aside
+              style={{ width: inspectorWidth }}
+              className="hidden shrink-0 border-l border-[var(--border)] bg-[var(--sidebar)] xl:flex xl:flex-col"
+            >
               {InspectorContent}
             </aside>
           )}
         </div>
       ) : (
-        /* Outgoing Queue View */
         <div className="flex flex-1 flex-col overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-3">
             <div className="flex items-center gap-3">
@@ -991,15 +1190,45 @@ export function ChatsView({
         </div>
       )}
 
-      {/* Mobile / Tablet Slide-over AI Controls Drawer */}
-      {mobileInspector && (
-        <div className="fixed inset-0 z-50 flex justify-end xl:hidden">
-          <div className="fixed inset-0 bg-black/70 backdrop-blur-[2px]" onClick={() => setMobileInspector(false)} />
-          <div className="relative z-10 h-full w-[290px] max-w-[88vw] border-l border-[var(--border)] bg-[var(--sidebar)] shadow-2xl">
-            {InspectorContent}
+      {/* Mobile / Tablet Drag-to-Dismiss Bottom Sheet for AI Controls */}
+      <AnimatePresence>
+        {mobileInspector && (
+          <div className="fixed inset-0 z-50 flex items-end xl:hidden">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="fixed inset-0 bg-black/70 backdrop-blur-[2px]"
+              onClick={() => setMobileInspector(false)}
+            />
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+              drag="y"
+              dragConstraints={{ top: 0, bottom: 0 }}
+              dragElastic={{ top: 0, bottom: 0.6 }}
+              onDragEnd={(_e, info) => {
+                if (info.offset.y > 100 || info.velocity.y > 450) {
+                  setMobileInspector(false);
+                }
+              }}
+              className="relative z-10 flex max-h-[82dvh] w-full flex-col rounded-t-2xl border-t border-[var(--border-strong)] bg-[var(--sidebar)] shadow-2xl"
+              style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+            >
+              <div className="flex justify-center pt-2.5 pb-1">
+                <span className="h-1 w-10 rounded-full bg-white/20" />
+              </div>
+              <div className="flex-1 overflow-y-auto">{InspectorContent}</div>
+            </motion.div>
           </div>
-        </div>
-      )}
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Image Lightbox */}
+      <ImageLightbox image={lightbox} onClose={() => setLightbox(null)} />
     </div>
   );
 }

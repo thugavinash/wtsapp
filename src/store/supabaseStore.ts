@@ -10,6 +10,7 @@ import type {
   OutgoingQueueJob,
   QueueJobStatus,
   QueueJobType,
+  ScheduledJobRecord,
   WaCallRecord,
   WaContactRecord,
   WaInstanceRecord,
@@ -1077,6 +1078,210 @@ export class SupabaseStore implements DataStore {
     return (data || []).length;
   }
 
+  // ---- Scheduled Jobs ----
+  async listScheduledJobs(instanceId?: number): Promise<ScheduledJobRecord[]> {
+    let q = this.client.from('wa_scheduled_jobs').select('*').order('next_run_at', { ascending: true });
+    if (instanceId) q = q.eq('instance_id', instanceId);
+    const { data, error } = await q;
+    if (error) return [];
+    return (data || []).map((r) => ({
+      id: Number(r.id),
+      instanceId: Number(r.instance_id),
+      jobKind: r.job_kind as 'message' | 'ai_digest',
+      title: String(r.title),
+      chatId: String(r.chat_id),
+      payload: (r.payload as Record<string, unknown>) || {},
+      scheduleType: r.schedule_type as 'once' | 'daily',
+      runAt: (r.run_at as string | null) ?? null,
+      cronTimes: Array.isArray(r.cron_times) ? r.cron_times.map(String) : [],
+      timezone: String(r.timezone || 'Asia/Kolkata'),
+      enabled: Boolean(r.enabled),
+      lastRunAt: (r.last_run_at as string | null) ?? null,
+      lastStatus: (r.last_status as string | null) ?? null,
+      nextRunAt: String(r.next_run_at),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async getScheduledJob(id: number): Promise<ScheduledJobRecord | null> {
+    const { data, error } = await this.client.from('wa_scheduled_jobs').select('*').eq('id', id).maybeSingle();
+    if (error || !data) return null;
+    return {
+      id: Number(data.id),
+      instanceId: Number(data.instance_id),
+      jobKind: data.job_kind as 'message' | 'ai_digest',
+      title: String(data.title),
+      chatId: String(data.chat_id),
+      payload: (data.payload as Record<string, unknown>) || {},
+      scheduleType: data.schedule_type as 'once' | 'daily',
+      runAt: (data.run_at as string | null) ?? null,
+      cronTimes: Array.isArray(data.cron_times) ? data.cron_times.map(String) : [],
+      timezone: String(data.timezone || 'Asia/Kolkata'),
+      enabled: Boolean(data.enabled),
+      lastRunAt: (data.last_run_at as string | null) ?? null,
+      lastStatus: (data.last_status as string | null) ?? null,
+      nextRunAt: String(data.next_run_at),
+      createdAt: String(data.created_at),
+      updatedAt: String(data.updated_at),
+    };
+  }
+
+  async createScheduledJob(input: {
+    instanceId: number;
+    jobKind: 'message' | 'ai_digest';
+    title: string;
+    chatId: string;
+    payload: Record<string, unknown>;
+    scheduleType: 'once' | 'daily';
+    runAt?: string | null;
+    cronTimes: string[];
+    timezone: string;
+    enabled: boolean;
+    nextRunAt: string;
+  }): Promise<ScheduledJobRecord> {
+    const { data, error } = await this.client
+      .from('wa_scheduled_jobs')
+      .insert({
+        instance_id: input.instanceId,
+        job_kind: input.jobKind,
+        title: input.title,
+        chat_id: input.chatId,
+        payload: input.payload,
+        schedule_type: input.scheduleType,
+        run_at: input.runAt ?? null,
+        cron_times: input.cronTimes,
+        timezone: input.timezone,
+        enabled: input.enabled,
+        next_run_at: input.nextRunAt,
+      })
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    return {
+      id: Number(data.id),
+      instanceId: Number(data.instance_id),
+      jobKind: data.job_kind as 'message' | 'ai_digest',
+      title: String(data.title),
+      chatId: String(data.chat_id),
+      payload: (data.payload as Record<string, unknown>) || {},
+      scheduleType: data.schedule_type as 'once' | 'daily',
+      runAt: (data.run_at as string | null) ?? null,
+      cronTimes: Array.isArray(data.cron_times) ? data.cron_times.map(String) : [],
+      timezone: String(data.timezone || 'Asia/Kolkata'),
+      enabled: Boolean(data.enabled),
+      lastRunAt: (data.last_run_at as string | null) ?? null,
+      lastStatus: (data.last_status as string | null) ?? null,
+      nextRunAt: String(data.next_run_at),
+      createdAt: String(data.created_at),
+      updatedAt: String(data.updated_at),
+    };
+  }
+
+  async updateScheduledJob(
+    id: number,
+    patch: Partial<{
+      title: string;
+      chatId: string;
+      payload: Record<string, unknown>;
+      scheduleType: 'once' | 'daily';
+      runAt: string | null;
+      cronTimes: string[];
+      timezone: string;
+      enabled: boolean;
+      lastRunAt: string | null;
+      lastStatus: string | null;
+      nextRunAt: string;
+    }>
+  ): Promise<ScheduledJobRecord | null> {
+    const update: Record<string, unknown> = {};
+    if (patch.title !== undefined) update.title = patch.title;
+    if (patch.chatId !== undefined) update.chat_id = patch.chatId;
+    if (patch.payload !== undefined) update.payload = patch.payload;
+    if (patch.scheduleType !== undefined) update.schedule_type = patch.scheduleType;
+    if (patch.runAt !== undefined) update.run_at = patch.runAt;
+    if (patch.cronTimes !== undefined) update.cron_times = patch.cronTimes;
+    if (patch.timezone !== undefined) update.timezone = patch.timezone;
+    if (patch.enabled !== undefined) update.enabled = patch.enabled;
+    if (patch.lastRunAt !== undefined) update.last_run_at = patch.lastRunAt;
+    if (patch.lastStatus !== undefined) update.last_status = patch.lastStatus;
+    if (patch.nextRunAt !== undefined) update.next_run_at = patch.nextRunAt;
+    const { data, error } = await this.client
+      .from('wa_scheduled_jobs')
+      .update(update)
+      .eq('id', id)
+      .select('*')
+      .maybeSingle();
+    if (error || !data) return null;
+    return {
+      id: Number(data.id),
+      instanceId: Number(data.instance_id),
+      jobKind: data.job_kind as 'message' | 'ai_digest',
+      title: String(data.title),
+      chatId: String(data.chat_id),
+      payload: (data.payload as Record<string, unknown>) || {},
+      scheduleType: data.schedule_type as 'once' | 'daily',
+      runAt: (data.run_at as string | null) ?? null,
+      cronTimes: Array.isArray(data.cron_times) ? data.cron_times.map(String) : [],
+      timezone: String(data.timezone || 'Asia/Kolkata'),
+      enabled: Boolean(data.enabled),
+      lastRunAt: (data.last_run_at as string | null) ?? null,
+      lastStatus: (data.last_status as string | null) ?? null,
+      nextRunAt: String(data.next_run_at),
+      createdAt: String(data.created_at),
+      updatedAt: String(data.updated_at),
+    };
+  }
+
+  async deleteScheduledJob(id: number): Promise<boolean> {
+    const { data, error } = await this.client.from('wa_scheduled_jobs').delete().eq('id', id).select('id').maybeSingle();
+    if (error) return false;
+    return Boolean(data);
+  }
+
+  async listDueScheduledJobs(limit = 10): Promise<ScheduledJobRecord[]> {
+    const { data, error } = await this.client
+      .from('wa_scheduled_jobs')
+      .select('*')
+      .eq('enabled', true)
+      .lte('next_run_at', new Date().toISOString())
+      .order('next_run_at', { ascending: true })
+      .limit(limit);
+    if (error) return [];
+    return (data || []).map((r) => ({
+      id: Number(r.id),
+      instanceId: Number(r.instance_id),
+      jobKind: r.job_kind as 'message' | 'ai_digest',
+      title: String(r.title),
+      chatId: String(r.chat_id),
+      payload: (r.payload as Record<string, unknown>) || {},
+      scheduleType: r.schedule_type as 'once' | 'daily',
+      runAt: (r.run_at as string | null) ?? null,
+      cronTimes: Array.isArray(r.cron_times) ? r.cron_times.map(String) : [],
+      timezone: String(r.timezone || 'Asia/Kolkata'),
+      enabled: Boolean(r.enabled),
+      lastRunAt: (r.last_run_at as string | null) ?? null,
+      lastStatus: (r.last_status as string | null) ?? null,
+      nextRunAt: String(r.next_run_at),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  async purgeOldLogs(olderThanDays = 3): Promise<{ notifications: number; deliveries: number; media: number }> {
+    const cutoff = new Date(Date.now() - Math.max(0, olderThanDays) * 86_400_000).toISOString();
+    const [{ data: n }, { data: d }] = await Promise.all([
+      this.client.from('wa_notifications').delete().lt('created_at', cutoff).select('receipt_id'),
+      this.client
+        .from('wa_webhook_deliveries')
+        .delete()
+        .in('status', ['delivered', 'failed'])
+        .lt('created_at', cutoff)
+        .select('id'),
+    ]);
+    return { notifications: (n || []).length, deliveries: (d || []).length, media: 0 };
+  }
+
   // ---- Stats ----
   async getStats() {
     const sevenDaysAgo = new Date(Date.now() - 6 * 86_400_000);
@@ -1086,7 +1291,7 @@ export class SupabaseStore implements DataStore {
     const sevenDaysAgoSec = Math.floor(sevenDaysAgo.getTime() / 1000);
     const startOfTodaySec = Math.floor(startOfToday.getTime() / 1000);
 
-    const [activeInsts, { data: msgs }, { data: whs }, { count: pendingCount }, { count: totalMsgs }] =
+    const [activeInsts, { data: msgs }, { data: whs }, { count: pendingCount }, { count: totalMsgs }, { count: totalContacts }, { count: totalNotes }, { count: totalWhs }] =
       await Promise.all([
         this.listInstances(false),
         this.client
@@ -1096,14 +1301,18 @@ export class SupabaseStore implements DataStore {
           .limit(5000),
         this.client
           .from('wa_webhook_deliveries')
-          .select('instance_id, status, latency_ms')
+          .select('instance_id, status, latency_ms, created_at')
           .gte('created_at', sevenDaysAgo.toISOString())
+          .order('created_at', { ascending: false })
           .limit(2000),
         this.client
           .from('wa_outgoing_queue')
           .select('id', { count: 'exact', head: true })
           .eq('status', 'pending'),
         this.client.from('wa_messages').select('id', { count: 'exact', head: true }),
+        this.client.from('wa_contacts').select('chat_id', { count: 'exact', head: true }),
+        this.client.from('wa_notifications').select('receipt_id', { count: 'exact', head: true }),
+        this.client.from('wa_webhook_deliveries').select('id', { count: 'exact', head: true }),
       ]);
 
     const activeIds = new Set(activeInsts.map((i) => i.id));
@@ -1119,16 +1328,22 @@ export class SupabaseStore implements DataStore {
       });
     }
     const dayMap = new Map(days.map((d) => [d.key, d]));
+    const hourlyHeatmap = new Array<number>(24).fill(0);
     let outToday = 0;
     let incToday = 0;
     for (const m of msgs || []) {
       if (!activeIds.has(Number(m.instance_id))) continue;
       const tsSec = Number(m.timestamp_sec || 0);
+      const dObj = new Date(tsSec * 1000);
+      if (m.direction === 'incoming') {
+        const istHour = (dObj.getUTCHours() + 5 + Math.floor((dObj.getUTCMinutes() + 30) / 60)) % 24;
+        hourlyHeatmap[istHour]++;
+      }
       if (tsSec >= startOfTodaySec) {
         if (m.direction === 'outgoing') outToday++;
         else incToday++;
       }
-      const dayKey = new Date(tsSec * 1000).toISOString().slice(0, 10);
+      const dayKey = dObj.toISOString().slice(0, 10);
       const b = dayMap.get(dayKey);
       if (b) {
         if (m.direction === 'outgoing') b.out++;
@@ -1145,6 +1360,14 @@ export class SupabaseStore implements DataStore {
         : 0;
     const successRate = totalWh > 0 ? Math.round((delivered.length / totalWh) * 1000) / 10 : 100;
     const dbApproxMb = Math.round(((totalMsgs || 0) * 0.002 + 2.5) * 100) / 100;
+    const latencySeries = activeWhs
+      .slice(0, 24)
+      .reverse()
+      .map((w) => ({
+        ts: String(w.created_at),
+        ms: Number(w.latency_ms || 0),
+        ok: w.status === 'delivered',
+      }));
 
     return {
       totalMessagesToday: outToday + incToday,
@@ -1155,6 +1378,15 @@ export class SupabaseStore implements DataStore {
       pendingQueueCount: pendingCount || 0,
       dbApproxMb,
       traffic7d: days.map(({ day, out, inc }) => ({ day, out, inc })),
+      hourlyHeatmap,
+      latencySeries,
+      tableCounts: {
+        messages: totalMsgs || 0,
+        contacts: totalContacts || 0,
+        notifications: totalNotes || 0,
+        deliveries: totalWhs || 0,
+        media: 0,
+      },
     };
   }
 

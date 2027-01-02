@@ -12,10 +12,13 @@ const EnvSchema = z.object({
   ADMIN_API_KEY: z.string().default(''),
   PARTNER_TOKEN: z.string().default(''),
   ENCRYPTION_KEY: z.string().default(''),
-  STORAGE_MODE: z.enum(['auto', 'supabase', 'local']).default('auto'),
+  STORAGE_MODE: z.enum(['auto', 'postgres', 'supabase', 'local']).default('auto'),
+  DATABASE_URL: z.string().default(''),
   SUPABASE_URL: z.string().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().default(''),
   SUPABASE_MEDIA_BUCKET: z.string().default('pingbox-media'),
+  GEMINI_API_KEY: z.string().default(''),
+  GEMINI_MODEL: z.string().default('gemini-2.5-flash-lite'),
   RATE_LIMIT_RPS: z.coerce.number().int().positive().default(50),
   ADMIN_RATE_LIMIT_RPS: z.coerce.number().int().positive().default(20),
   WEBHOOK_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
@@ -46,16 +49,24 @@ if (isProd) {
   }
 }
 
+const hasPostgres = Boolean(raw.DATABASE_URL.trim());
 const hasSupabase = Boolean(raw.SUPABASE_URL.trim() && raw.SUPABASE_SERVICE_ROLE_KEY.trim());
-const resolvedStorageMode: 'supabase' | 'local' =
-  raw.STORAGE_MODE === 'supabase'
-    ? 'supabase'
-    : raw.STORAGE_MODE === 'local'
-      ? 'local'
-      : hasSupabase
-        ? 'supabase'
-        : 'local';
+const resolvedStorageMode: 'postgres' | 'supabase' | 'local' =
+  raw.STORAGE_MODE === 'postgres'
+    ? 'postgres'
+    : raw.STORAGE_MODE === 'supabase'
+      ? 'supabase'
+      : raw.STORAGE_MODE === 'local'
+        ? 'local'
+        : hasPostgres
+          ? 'postgres'
+          : hasSupabase
+            ? 'supabase'
+            : 'local';
 
+if (resolvedStorageMode === 'postgres' && !hasPostgres) {
+  throw new Error('STORAGE_MODE=postgres requires DATABASE_URL');
+}
 if (resolvedStorageMode === 'supabase' && !hasSupabase) {
   throw new Error('STORAGE_MODE=supabase requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY');
 }
@@ -81,9 +92,12 @@ export const config = {
   partnerToken: raw.PARTNER_TOKEN.trim(),
   encryptionKeyHex: raw.ENCRYPTION_KEY.trim(),
   storageMode: resolvedStorageMode,
+  databaseUrl: raw.DATABASE_URL.trim(),
   supabaseUrl: raw.SUPABASE_URL.trim(),
   supabaseServiceRoleKey: raw.SUPABASE_SERVICE_ROLE_KEY.trim(),
   supabaseMediaBucket: raw.SUPABASE_MEDIA_BUCKET.trim() || 'pingbox-media',
+  geminiApiKey: raw.GEMINI_API_KEY.trim(),
+  geminiModel: raw.GEMINI_MODEL.trim() || 'gemini-2.5-flash-lite',
   rateLimitRps: raw.RATE_LIMIT_RPS,
   adminRateLimitRps: raw.ADMIN_RATE_LIMIT_RPS,
   webhookTimeoutMs: raw.WEBHOOK_TIMEOUT_MS,

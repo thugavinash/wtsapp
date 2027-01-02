@@ -21,6 +21,7 @@ const { decryptString, encryptString } = await import('../src/crypto.js');
 const { MessageBurstDebouncer } = await import('../src/services/burstDebounce.js');
 const { OutgoingQueueService } = await import('../src/services/queue.js');
 const { RateLimiter } = await import('../src/services/rateLimit.js');
+const { computeNextDailyRun } = await import('../src/services/scheduler.js');
 const { WebhookService } = await import('../src/services/webhooks.js');
 const { LocalStore } = await import('../src/store/localStore.js');
 const {
@@ -941,5 +942,88 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     await store.setAuthKeys(inst.id, { 'session-1': 'enc1', 'session-2': 'enc2' });
     const batch = await store.getAuthKeys(inst.id, ['session-1', 'session-2', 'missing-3']);
     assert.deepEqual(batch, { 'session-1': 'enc1', 'session-2': 'enc2' });
+  });
+
+  it('supports chat AI notes, pinned chats, quick replies, scheduler CRUD, and DB purge', async () => {
+    const inst = await store.createInstance({ name: 'Scheduler Line', apiToken: 'tok_sched_1' });
+
+    // Settings sanitization for notes, pins, quick replies
+    const updated = mergeSettings(DEFAULT_INSTANCE_SETTINGS, {
+      contactNotes: { '919876543210': 'Best friend — casual' },
+      pinnedChats: ['919876543210'],
+      quickReplies: [{ id: 't1', shortcut: 'hello', text: 'Ha cheppu!' }],
+    });
+    assert.equal(updated.contactNotes['919876543210@c.us'], 'Best friend — casual');
+    assert.deepEqual(updated.pinnedChats, ['919876543210@c.us']);
+    assert.equal(updated.quickReplies[0].shortcut, '/hello');
+
+    // Next daily IST slot is always in the future
+    const nextIso = computeNextDailyRun(['07:30', '19:30'], 'Asia/Kolkata');
+    assert.ok(Date.parse(nextIso) > Date.now());
+
+    // Per-chat meta endpoint (pin + AI note)
+    const metaRes = await fetch(
+      `${baseUrl}/api/instances/${inst.id}/chats/${encodeURIComponent('919876543210@c.us')}/meta`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+        body: JSON.stringify({ pinned: true, aiNote: 'Formal tone only' }),
+      }
+    );
+    assert.equal(metaRes.status, 200);
+    const metaInst = (await metaRes.json()) as { settings: { pinnedChats: string[]; contactNotes: Record<string, string> } };
+    assert.ok(metaInst.settings.pinnedChats.includes('919876543210@c.us'));
+    assert.equal(metaInst.settings.contactNotes['919876543210@c.us'], 'Formal tone only');
+
+    // Scheduler CRUD
+    const createRes = await fetch(`${baseUrl}/api/scheduler`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+      body: JSON.stringify({
+        instanceId: inst.id,
+        jobKind: 'ai_digest',
+        title: 'Morning & Evening AI',
+        chatId: '919876543210',
+        scheduleType: 'daily',
+        cronTimes: ['07:30', '19:30'],
+        timezone: 'Asia/Kolkata',
+        payload: { language: 'english', maxItems: 10 },
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const job = (await createRes.json()) as { id: number; enabled: boolean };
+    assert.equal(job.enabled, true);
+
+    const listRes = await fetch(`${baseUrl}/api/scheduler?instanceId=${inst.id}`, {
+      headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
+    });
+    assert.equal(listRes.status, 200);
+    const listed = (await listRes.json()) as Array<{ id: number }>;
+    assert.ok(listed.some((j) => j.id === job.id));
+
+    const patchRes = await fetch(`${baseUrl}/api/scheduler/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(((await patchRes.json()) as { enabled: boolean }).enabled, false);
+
+    const delRes = await fetch(`${baseUrl}/api/scheduler/${job.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': 'test-admin-secret-12345' },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(((await delRes.json()) as { deleted: boolean }).deleted, true);
+
+    // 1-click DB purge endpoint
+    const purgeRes = await fetch(`${baseUrl}/api/system/purge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' },
+      body: JSON.stringify({ olderThanDays: 0 }),
+    });
+    assert.equal(purgeRes.status, 200);
+    const purged = (await purgeRes.json()) as { ok: boolean };
+    assert.equal(purged.ok, true);
   });
 });

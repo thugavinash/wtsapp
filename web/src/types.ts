@@ -7,6 +7,32 @@ export type InstanceState =
 
 export type YesNo = 'yes' | 'no';
 export type AutomationMode = 'all' | 'allowlist' | 'blocklist';
+export type StorageMode = 'postgres' | 'supabase' | 'local';
+
+export interface QuickReplyTemplate {
+  id: string;
+  shortcut: string;
+  text: string;
+}
+
+export interface ScheduledJob {
+  id: number;
+  instanceId: number;
+  jobKind: 'message' | 'ai_digest';
+  title: string;
+  chatId: string;
+  payload: Record<string, unknown>;
+  scheduleType: 'once' | 'daily';
+  runAt?: string | null;
+  cronTimes: string[];
+  timezone: string;
+  enabled: boolean;
+  lastRunAt?: string | null;
+  lastStatus?: string | null;
+  nextRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface InstanceSettings {
   webhookUrl: string;
@@ -35,6 +61,9 @@ export interface InstanceSettings {
   quietHoursEnd: string;
   quietHoursTz: string;
   disconnectAlertUrl: string;
+  contactNotes: Record<string, string>;
+  pinnedChats: string[];
+  quickReplies: QuickReplyTemplate[];
 }
 
 export interface AuditEvent {
@@ -63,12 +92,13 @@ export interface WaInstance {
 
 export interface LiveEvent {
   id: string;
-  type: 'signal' | 'state' | 'webhook' | 'queue' | 'message';
+  type: 'signal' | 'state' | 'webhook' | 'queue' | 'message' | 'burst';
   instanceId?: number;
   tag: 'IN' | 'OUT' | 'WH' | 'SYS' | 'QUEUE';
   summary: string;
   meta?: string;
   timestamp: string;
+  payload?: Record<string, unknown>;
 }
 
 export interface WebhookDelivery {
@@ -85,8 +115,10 @@ export interface WebhookDelivery {
 }
 
 export interface OverviewResponse {
-  storageMode: 'supabase' | 'local';
+  storageMode: StorageMode;
   publicBaseUrl: string;
+  geminiConfigured?: boolean;
+  schedulerCount?: number;
   uptimeSec: number;
   memoryMb: { rss: number; limit: number };
   rateLimitRps: number;
@@ -100,6 +132,15 @@ export interface OverviewResponse {
     pendingQueueCount: number;
     dbApproxMb: number;
     traffic7d: Array<{ day: string; out: number; inc: number }>;
+    hourlyHeatmap: number[];
+    latencySeries: Array<{ ts: string; ms: number; ok: boolean }>;
+    tableCounts: {
+      messages: number;
+      contacts: number;
+      notifications: number;
+      deliveries: number;
+      media: number;
+    };
   };
   recentEvents: LiveEvent[];
   recentDeliveries: WebhookDelivery[];
@@ -140,4 +181,4 @@ export interface QueueJob {
   scheduledAt: string;
 }
 
-export type ViewId = 'home' | 'numbers' | 'automation' | 'api' | 'chats';
+export type ViewId = 'home' | 'chats' | 'automation' | 'scheduler' | 'numbers' | 'api';

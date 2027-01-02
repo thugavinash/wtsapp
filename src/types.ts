@@ -7,6 +7,32 @@ export type InstanceState =
 
 export type YesNo = 'yes' | 'no';
 export type AutomationMode = 'all' | 'allowlist' | 'blocklist';
+export type StorageMode = 'postgres' | 'supabase' | 'local';
+
+export interface QuickReplyTemplate {
+  id: string;
+  shortcut: string;
+  text: string;
+}
+
+export interface ScheduledJobRecord {
+  id: number;
+  instanceId: number;
+  jobKind: 'message' | 'ai_digest';
+  title: string;
+  chatId: string;
+  payload: Record<string, unknown>;
+  scheduleType: 'once' | 'daily';
+  runAt?: string | null;
+  cronTimes: string[]; // e.g. ['07:30', '19:30'] in timezone
+  timezone: string;
+  enabled: boolean;
+  lastRunAt?: string | null;
+  lastStatus?: string | null;
+  nextRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface InstanceSettings {
   webhookUrl: string;
@@ -35,6 +61,9 @@ export interface InstanceSettings {
   quietHoursEnd: string;
   quietHoursTz: string;
   disconnectAlertUrl: string;
+  contactNotes: Record<string, string>;
+  pinnedChats: string[];
+  quickReplies: QuickReplyTemplate[];
 }
 
 export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
@@ -64,6 +93,13 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   quietHoursEnd: '08:00',
   quietHoursTz: 'Asia/Kolkata',
   disconnectAlertUrl: '',
+  contactNotes: {},
+  pinnedChats: [],
+  quickReplies: [
+    { id: 'qr_busy', shortcut: '/busy', text: 'Koncham busy unna, tarvata call chestha' },
+    { id: 'qr_call', shortcut: '/call', text: 'Free ainaka call cheyi' },
+    { id: 'qr_ok', shortcut: '/ok', text: 'Ha ok done' },
+  ],
 };
 
 export interface AuditEvent {
@@ -213,7 +249,7 @@ export interface WebhookDeliveryRecord {
 
 export interface LiveEvent {
   id: string;
-  type: 'signal' | 'state' | 'webhook' | 'queue' | 'message';
+  type: 'signal' | 'state' | 'webhook' | 'queue' | 'message' | 'burst';
   instanceId?: number;
   tag: 'IN' | 'OUT' | 'WH' | 'SYS' | 'QUEUE';
   summary: string;

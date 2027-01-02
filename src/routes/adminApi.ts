@@ -5,6 +5,7 @@ import type { BaileysManager } from '../baileys/manager.js';
 import type { AuditLogService } from '../services/audit.js';
 import type { OutgoingQueueService } from '../services/queue.js';
 import { BruteForceGuard } from '../services/rateLimit.js';
+import { computeNextDailyRun, type SchedulerService } from '../services/scheduler.js';
 import type { WebhookService } from '../services/webhooks.js';
 import type { DataStore } from '../store/types.js';
 import { DEFAULT_INSTANCE_SETTINGS, type LiveEvent } from '../types.js';
@@ -87,9 +88,10 @@ export function createAdminRouter(deps: {
   baileys: BaileysManager;
   webhooks: WebhookService;
   queue: OutgoingQueueService;
+  scheduler?: SchedulerService;
   audit: AuditLogService;
 }): Router {
-  const { store, baileys, webhooks, queue, audit } = deps;
+  const { store, baileys, webhooks, queue, scheduler, audit } = deps;
   const router = Router();
 
   // Public auth status check so UI knows whether to show login prompt
@@ -153,15 +155,18 @@ export function createAdminRouter(deps: {
   });
 
   router.get('/overview', async (_req, res) => {
-    const [instances, stats, recentDeliveries] = await Promise.all([
+    const [instances, stats, recentDeliveries, scheduledJobs] = await Promise.all([
       store.listInstances(),
       store.getStats(),
       store.listWebhookDeliveries(undefined, 20),
+      store.listScheduledJobs().catch(() => []),
     ]);
     const mem = process.memoryUsage();
     res.json({
       storageMode: store.mode,
       publicBaseUrl: config.publicBaseUrl,
+      geminiConfigured: Boolean(config.geminiApiKey),
+      schedulerCount: scheduledJobs.filter((j) => j.enabled).length,
       uptimeSec: Math.floor(process.uptime()),
       memoryMb: {
         rss: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
@@ -575,6 +580,161 @@ export function createAdminRouter(deps: {
       res.json(updated);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
+    }
+  });
+
+  // Per-chat AI note + pin/unpin favorite chat
+  router.post('/instances/:id/chats/:chatId/meta', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const inst = await store.getInstance(id);
+      if (!inst) {
+        res.status(404).json({ error: 'Instance not found' });
+        return;
+      }
+      const decoded = safeDecodeParam(String(req.params.chatId));
+      if (!decoded) {
+        res.status(400).json({ error: 'Invalid chatId encoding' });
+        return;
+      }
+      const norm = jidToChatId(chatIdToJid(decoded));
+      const patch: Record<string, unknown> = {};
+      if (typeof req.body?.pinned === 'boolean') {
+        const pins = new Set(inst.settings.pinnedChats || []);
+        if (req.body.pinned) pins.add(norm);
+        else pins.delete(norm);
+        patch.pinnedChats = [...pins];
+      }
+      if (req.body?.aiNote !== undefined) {
+        const notes = { ...(inst.settings.contactNotes || {}) };
+        const clean = String(req.body.aiNote || '').trim().slice(0, 500);
+        if (clean) notes[norm] = clean;
+        else delete notes[norm];
+        patch.contactNotes = notes;
+      }
+      const next = mergeSettings(inst.settings, patch);
+      const updated = await store.updateInstanceSettings(id, next);
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
+    }
+  });
+
+  // ---- Built-in Scheduler (AI News Digest & Scheduled Messages) ----
+  router.get('/scheduler', async (req, res) => {
+    const instanceId = req.query.instanceId ? Number(req.query.instanceId) : undefined;
+    const jobs = await store.listScheduledJobs(instanceId);
+    res.json(jobs);
+  });
+
+  router.post('/scheduler', async (req, res) => {
+    try {
+      const instanceId = Number(req.body?.instanceId);
+      const inst = await store.getInstance(instanceId);
+      if (!inst) {
+        res.status(404).json({ error: 'Instance not found' });
+        return;
+      }
+      const jobKind = req.body?.jobKind === 'ai_digest' ? 'ai_digest' : 'message';
+      const scheduleType = req.body?.scheduleType === 'once' ? 'once' : 'daily';
+      const title = String(req.body?.title || (jobKind === 'ai_digest' ? 'Daily AI News Digest' : 'Scheduled Message')).trim();
+      const rawChat = String(req.body?.chatId || '').trim();
+      if (!rawChat) {
+        res.status(400).json({ error: 'Target chatId/phone is required' });
+        return;
+      }
+      const chatId = jidToChatId(chatIdToJid(rawChat));
+      const timezone = String(req.body?.timezone || 'Asia/Kolkata').trim();
+      const cronTimes = Array.isArray(req.body?.cronTimes)
+        ? req.body.cronTimes.map(String).filter(Boolean)
+        : ['07:30', '19:30'];
+      const runAt = req.body?.runAt ? new Date(String(req.body.runAt)).toISOString() : null;
+      const nextRunAt =
+        scheduleType === 'once' && runAt
+          ? runAt
+          : computeNextDailyRun(cronTimes, timezone);
+      const payload = (req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {}) as Record<string, unknown>;
+      const created = await store.createScheduledJob({
+        instanceId,
+        jobKind,
+        title,
+        chatId,
+        payload,
+        scheduleType,
+        runAt,
+        cronTimes: scheduleType === 'daily' ? cronTimes : [],
+        timezone,
+        enabled: req.body?.enabled !== false,
+        nextRunAt,
+      });
+      scheduler?.markDirty();
+      audit.record({ action: 'scheduler_created', ip: getClientIp(req), target: `#${created.id}`, detail: created.title });
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed creating scheduled job' });
+    }
+  });
+
+  router.patch('/scheduler/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const existing = await store.getScheduledJob(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Scheduled job not found' });
+        return;
+      }
+      const patch: Record<string, unknown> = {};
+      if (typeof req.body?.title === 'string') patch.title = req.body.title.trim();
+      if (typeof req.body?.chatId === 'string' && req.body.chatId.trim()) {
+        patch.chatId = jidToChatId(chatIdToJid(req.body.chatId.trim()));
+      }
+      if (req.body?.payload && typeof req.body.payload === 'object') patch.payload = req.body.payload;
+      if (typeof req.body?.enabled === 'boolean') patch.enabled = req.body.enabled;
+      if (Array.isArray(req.body?.cronTimes)) {
+        const times = req.body.cronTimes.map(String).filter(Boolean);
+        patch.cronTimes = times;
+        patch.nextRunAt = computeNextDailyRun(times, String(req.body?.timezone || existing.timezone));
+      }
+      if (typeof req.body?.timezone === 'string' && req.body.timezone.trim()) patch.timezone = req.body.timezone.trim();
+      const updated = await store.updateScheduledJob(id, patch);
+      scheduler?.markDirty();
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
+    }
+  });
+
+  router.delete('/scheduler/:id', async (req, res) => {
+    const ok = await store.deleteScheduledJob(Number(req.params.id));
+    res.json({ deleted: ok });
+  });
+
+  router.post('/scheduler/:id/run', async (req, res) => {
+    try {
+      if (!scheduler) {
+        res.status(503).json({ error: 'Scheduler service not initialized' });
+        return;
+      }
+      const result = await scheduler.runNow(Number(req.params.id));
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Run failed' });
+    }
+  });
+
+  // ---- Maintenance / 1-click DB Cleanup ----
+  router.post('/system/purge', async (req, res) => {
+    try {
+      const days = req.body?.olderThanDays !== undefined ? Number(req.body.olderThanDays) : 3;
+      const result = await store.purgeOldLogs(Number.isFinite(days) ? days : 3);
+      audit.record({
+        action: 'db_purged',
+        ip: getClientIp(req),
+        detail: `notes=${result.notifications} wh=${result.deliveries} media=${result.media}`,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Purge failed' });
     }
   });
 

@@ -1,6 +1,8 @@
 import { useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowRight,
+  CalendarClock,
   Check,
   Clock,
   Copy,
@@ -11,6 +13,13 @@ import {
   Smartphone,
   Webhook,
 } from 'lucide-react';
+import {
+  AnimatedNumber,
+  HourlyHeatmap,
+  LatencySparkline,
+  SpotlightCard,
+  TrafficSplineChart,
+} from '../components/MotionPrimitives';
 import type { LiveEvent, OverviewResponse, ViewId, WaInstance } from '../types';
 
 interface HomeViewProps {
@@ -59,7 +68,6 @@ export function HomeView({
   const liveCount = overview.instances.filter((i) => i.state === 'authorized').length;
   const delayMs = activeInstance?.settings.delaySendMessagesMilliseconds ?? 3000;
   const filteredEvents = filter === 'all' ? liveEvents : liveEvents.filter((e) => e.tag === filter);
-  const maxBar = Math.max(8, ...overview.stats.traffic7d.map((d) => Math.max(d.out, d.inc)));
   const hasTraffic7d = overview.stats.traffic7d.some((d) => d.out > 0 || d.inc > 0);
   const hasWebhook = Boolean(activeInstance?.settings.webhookUrl);
   const autoMode = activeInstance?.settings.automationMode || 'all';
@@ -80,7 +88,7 @@ export function HomeView({
           <h1 className="text-2xl font-semibold tracking-tight text-[var(--fg)]">Overview</h1>
           <p className="text-xs text-[var(--muted)]">
             {liveCount > 0
-              ? `Your WhatsApp gateway is live. Filter: ${filterLabel}.`
+              ? `Gateway live on ${overview.storageMode} storage · Filter: ${filterLabel}.`
               : 'Link a WhatsApp number to start syncing chats and n8n webhooks.'}
           </p>
         </div>
@@ -104,17 +112,18 @@ export function HomeView({
         </div>
       </div>
 
-      {/* Calm Monochrome KPI Row (single emerald accent for live status) */}
+      {/* Bento Spotlight KPI Row with Live Counting Springs */}
       <div className="stagger-1 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="panel rounded-xl p-4">
+        <SpotlightCard className="rounded-xl p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--muted)]">Connected</span>
             <Smartphone className="h-3.5 w-3.5 text-[var(--muted)]" />
           </div>
           <div className="mt-2.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]">
-              {liveCount}
-            </span>
+            <AnimatedNumber
+              value={liveCount}
+              className="text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]"
+            />
             <span className="text-xs text-[var(--muted)]">/ {overview.instances.length}</span>
           </div>
           <div className="mt-2 flex items-center gap-1.5 text-xs text-[var(--muted)]">
@@ -125,67 +134,75 @@ export function HomeView({
             />
             <span>{liveCount > 0 ? 'Online' : 'Scan QR'}</span>
           </div>
-        </div>
+        </SpotlightCard>
 
-        <div className="panel rounded-xl p-4">
+        <SpotlightCard className="rounded-xl p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--muted)]">Messages Today</span>
             <MessageSquare className="h-3.5 w-3.5 text-[var(--muted)]" />
           </div>
-          <div className="mt-2.5 text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]">
-            {overview.stats.totalMessagesToday}
+          <div className="mt-2.5">
+            <AnimatedNumber
+              value={overview.stats.totalMessagesToday}
+              className="text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]"
+            />
           </div>
           <div className="mt-2 font-mono text-[11px] tabular-nums text-[var(--muted)]">
             <span className="text-[var(--accent-text)]">{overview.stats.incomingToday} in</span> ·{' '}
             <span>{overview.stats.outgoingToday} out</span>
           </div>
-        </div>
+        </SpotlightCard>
 
-        <div className="panel rounded-xl p-4">
+        <SpotlightCard className="rounded-xl p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--muted)]">Webhook Rate</span>
             <Webhook className="h-3.5 w-3.5 text-[var(--muted)]" />
           </div>
           <div className="mt-2.5 flex items-baseline gap-0.5">
-            <span className="text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]">
-              {overview.stats.webhookSuccessRate}
-            </span>
+            <AnimatedNumber
+              value={overview.stats.webhookSuccessRate}
+              decimals={overview.stats.webhookSuccessRate % 1 !== 0 ? 1 : 0}
+              className="text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]"
+            />
             <span className="text-xs text-[var(--muted)]">%</span>
           </div>
           <div className="mt-2 font-mono text-[11px] tabular-nums text-[var(--muted)]">
             {overview.stats.avgWebhookLatencyMs || 0} ms avg
           </div>
-        </div>
+        </SpotlightCard>
 
-        <div className="panel rounded-xl p-4">
+        <SpotlightCard className="rounded-xl p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--muted)]">Outgoing Queue</span>
             <Clock className="h-3.5 w-3.5 text-[var(--muted)]" />
           </div>
-          <div className="mt-2.5 text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]">
-            {overview.stats.pendingQueueCount}
+          <div className="mt-2.5">
+            <AnimatedNumber
+              value={overview.stats.pendingQueueCount}
+              className="text-2xl font-semibold tabular-nums tracking-tight text-[var(--fg)]"
+            />
           </div>
           <div className="mt-2 font-mono text-[11px] tabular-nums text-[var(--muted)]">
             {(delayMs / 1000).toFixed(1)}s spacing
           </div>
-        </div>
+        </SpotlightCard>
       </div>
 
-      {/* Live Quick-Nav Strip (shows Chat Filter right on Home!) */}
+      {/* Live Quick-Nav Strip */}
       <div className="stagger-2 grid grid-cols-1 gap-3 md:grid-cols-3">
         <button
           type="button"
-          onClick={() => onNavigate('numbers')}
-          className="panel-interactive flex items-center justify-between gap-3 rounded-xl p-4 text-left"
+          onClick={() => onNavigate('scheduler')}
+          className="panel-interactive specular-card flex items-center justify-between gap-3 rounded-xl p-4 text-left"
         >
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-[var(--fg-secondary)]">
-              <Smartphone className="h-4 w-4" />
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
+              <CalendarClock className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-medium text-[var(--fg)]">WhatsApp Link</div>
-              <div className="truncate text-xs text-[var(--muted)]">
-                {activeInstance?.phoneNumber ? `+${activeInstance.phoneNumber}` : 'Pair phone via QR'}
+              <div className="text-xs font-medium text-[var(--fg)]">Scheduler &amp; AI Digest</div>
+              <div className="truncate text-xs text-[var(--accent-text)]">
+                {overview.schedulerCount || 0} active jobs
               </div>
             </div>
           </div>
@@ -195,15 +212,15 @@ export function HomeView({
         <button
           type="button"
           onClick={() => onNavigate('automation')}
-          className="panel-interactive flex items-center justify-between gap-3 rounded-xl p-4 text-left"
+          className="panel-interactive specular-card flex items-center justify-between gap-3 rounded-xl p-4 text-left"
         >
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-[var(--fg-secondary)]">
               <Filter className="h-4 w-4" />
             </div>
             <div className="min-w-0">
               <div className="text-xs font-medium text-[var(--fg)]">Chat Filter</div>
-              <div className="truncate text-xs text-[var(--accent-text)]">{filterLabel}</div>
+              <div className="truncate text-xs text-[var(--muted)]">{filterLabel}</div>
             </div>
           </div>
           <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
@@ -212,7 +229,7 @@ export function HomeView({
         <button
           type="button"
           onClick={() => onNavigate('automation')}
-          className="panel-interactive flex items-center justify-between gap-3 rounded-xl p-4 text-left"
+          className="panel-interactive specular-card flex items-center justify-between gap-3 rounded-xl p-4 text-left"
         >
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-[var(--fg-secondary)]">
@@ -229,38 +246,87 @@ export function HomeView({
         </button>
       </div>
 
-      {/* Main 2-column content */}
+      {/* Bento Interactive Charts Row */}
+      <div className="stagger-2 grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <div className="panel specular-card relative space-y-3 rounded-xl p-4 lg:col-span-7">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-[var(--fg)]">7-Day Traffic</h2>
+            <div className="flex items-center gap-3 font-mono text-[10px] text-[var(--muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[var(--accent)]" /> Incoming
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-zinc-400" /> Outgoing
+              </span>
+            </div>
+          </div>
+          {hasTraffic7d ? (
+            <TrafficSplineChart data={overview.stats.traffic7d} />
+          ) : (
+            <div className="surface-inset flex h-[156px] items-center justify-center rounded-lg text-xs text-[var(--muted)]">
+              Spline chart fills after your first message
+            </div>
+          )}
+        </div>
+
+        <div className="panel specular-card relative flex flex-col justify-between gap-3 rounded-xl p-4 lg:col-span-5">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-[var(--fg)]">Webhook Latency</h2>
+              <span className="font-mono text-[11px] text-[var(--accent-text)]">
+                {overview.stats.avgWebhookLatencyMs || 0} ms avg
+              </span>
+            </div>
+            <div className="surface-inset rounded-lg p-2">
+              <LatencySparkline series={overview.stats.latencySeries || []} />
+            </div>
+          </div>
+
+          <div className="border-t border-[var(--border)] pt-3">
+            <HourlyHeatmap hours={overview.stats.hourlyHeatmap || []} />
+          </div>
+        </div>
+      </div>
+
+      {/* Main 2-column content: Live Activity + Delay & System */}
       <div className="stagger-3 grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Live Activity Feed */}
         <div className="panel flex flex-col overflow-hidden rounded-xl lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-3">
             <div className="flex items-center gap-2">
               <h2 className="text-xs font-semibold text-[var(--fg)]">Live Activity</h2>
               <span className="badge-ok inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px]">
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok-dot)]" />
+                <span className="radar-dot h-1.5 w-1.5 rounded-full bg-[var(--ok-dot)]" />
                 LIVE
               </span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="surface-inset flex items-center gap-0.5 rounded-lg p-0.5">
               {([
                 { id: 'all', label: 'All' },
                 { id: 'IN', label: 'In' },
                 { id: 'OUT', label: 'Out' },
                 { id: 'WH', label: 'Webhooks' },
-              ] as const).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setFilter(tab.id)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                    filter === tab.id
-                      ? 'bg-white/[0.08] text-[var(--fg)]'
-                      : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+              ] as const).map((tab) => {
+                const active = filter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilter(tab.id)}
+                    className={`relative rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                      active ? 'text-[var(--fg)]' : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="activity-filter-pill"
+                        transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                        className="absolute inset-0 rounded-md bg-white/[0.09]"
+                      />
+                    )}
+                    <span className="relative z-10">{tab.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -340,38 +406,44 @@ export function HomeView({
                 </div>
               )
             ) : (
-              filteredEvents.slice(0, 16).map((evt) => {
-                const badgeCls =
-                  evt.tag === 'IN' ? 'badge-ok' : evt.tag === 'WH' ? 'badge-info' : 'badge-neutral';
-                return (
-                  <div
-                    key={evt.id}
-                    className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs transition hover:bg-[var(--hover)]"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--muted)]">
-                        {new Date(evt.timestamp).toTimeString().slice(0, 8)}
-                      </span>
-                      <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${badgeCls}`}>
-                        {evt.tag}
-                      </span>
-                      <span className="truncate text-[var(--fg-secondary)]">{evt.summary}</span>
-                    </div>
-                    {evt.meta && (
-                      <span className="hidden shrink-0 font-mono text-[11px] text-[var(--muted)] sm:inline">
-                        {evt.meta}
-                      </span>
-                    )}
-                  </div>
-                );
-              })
+              <AnimatePresence initial={false}>
+                {filteredEvents.slice(0, 16).map((evt) => {
+                  const badgeCls =
+                    evt.tag === 'IN' ? 'badge-ok' : evt.tag === 'WH' ? 'badge-info' : 'badge-neutral';
+                  return (
+                    <motion.div
+                      key={evt.id}
+                      initial={{ opacity: 0, y: -8, backgroundColor: 'rgba(16, 185, 129, 0.14)' }}
+                      animate={{ opacity: 1, y: 0, backgroundColor: 'rgba(16, 185, 129, 0)' }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+                      className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs hover:bg-[var(--hover)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--muted)]">
+                          {new Date(evt.timestamp).toTimeString().slice(0, 8)}
+                        </span>
+                        <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${badgeCls}`}>
+                          {evt.tag}
+                        </span>
+                        <span className="truncate text-[var(--fg-secondary)]">{evt.summary}</span>
+                      </div>
+                      {evt.meta && (
+                        <span className="hidden shrink-0 font-mono text-[11px] text-[var(--muted)] sm:inline">
+                          {evt.meta}
+                        </span>
+                      )}
+                    </motion.div>
+                  );
+                })}
+              </AnimatePresence>
             )}
           </div>
         </div>
 
-        {/* Right column: Delay + System + 7-day chart */}
+        {/* Right column: Delay + System */}
         <div className="flex flex-col gap-4 lg:col-span-5">
-          <div className="panel space-y-3 rounded-xl p-4">
+          <div className="panel specular-card relative space-y-3 rounded-xl p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-xs font-semibold text-[var(--fg)]">Anti-Ban Send Delay</h2>
@@ -400,7 +472,7 @@ export function HomeView({
             </div>
           </div>
 
-          <div className="panel space-y-4 rounded-xl p-4">
+          <div className="panel specular-card relative space-y-4 rounded-xl p-4">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold text-[var(--fg)]">System</h2>
               <span className="font-mono text-[11px] tabular-nums text-[var(--muted)]">
@@ -427,7 +499,7 @@ export function HomeView({
               <div className="space-y-1.5">
                 <div className="flex justify-between text-xs">
                   <span className="text-[var(--muted)]">
-                    {overview.storageMode === 'supabase' ? 'Database' : 'Local Store'}
+                    {overview.storageMode === 'local' ? 'Local Store' : 'Database'}
                   </span>
                   <span className="font-mono tabular-nums text-[var(--fg-secondary)]">
                     {overview.stats.dbApproxMb} / 500 MB
@@ -442,49 +514,18 @@ export function HomeView({
               </div>
             </div>
 
-            <div className="space-y-2 border-t border-[var(--border)] pt-3">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[var(--muted)]">Last 7 Days</span>
-                <div className="flex items-center gap-3 text-[10px] text-[var(--muted)]">
-                  <span className="inline-flex items-center gap-1">
-                    <span className="inline-block h-2 w-2 rounded-[2px] bg-[var(--accent)]" /> In
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="inline-block h-2 w-2 rounded-[2px] bg-zinc-500" /> Out
-                  </span>
-                </div>
-              </div>
-              {hasTraffic7d ? (
-                <div className="flex h-20 items-end gap-2 pt-1">
-                  {overview.stats.traffic7d.map((d) => (
-                    <div key={d.day} className="flex h-full flex-1 flex-col items-center justify-end gap-1.5">
-                      <div className="flex w-full flex-1 items-end justify-center gap-1">
-                        <div
-                          className="bar-grow w-2 rounded-t-[3px] bg-[var(--accent)]"
-                          title={`In: ${d.inc}`}
-                          style={{ height: `${Math.max(5, (d.inc / maxBar) * 100)}%` }}
-                        />
-                        <div
-                          className="bar-grow w-2 rounded-t-[3px] bg-zinc-600"
-                          title={`Out: ${d.out}`}
-                          style={{ height: `${Math.max(5, (d.out / maxBar) * 100)}%` }}
-                        />
-                      </div>
-                      <span className="font-mono text-[10px] text-[var(--muted)]">{d.day.slice(0, 1)}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="surface-inset flex h-20 items-center justify-center rounded-lg text-[11px] text-[var(--muted)]">
-                  Chart fills after your first message
-                </div>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('scheduler')}
+              className="btn-secondary flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium"
+            >
+              Open Health &amp; DB Cleanup →
+            </button>
           </div>
         </div>
       </div>
 
-      {/* Connected Numbers (only show table when >1; compact card when 0 or 1!) */}
+      {/* Connected Numbers */}
       {overview.instances.length > 1 ? (
         <div className="panel overflow-hidden rounded-xl">
           <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">

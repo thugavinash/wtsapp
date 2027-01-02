@@ -232,6 +232,9 @@ export function mergeSettings(
     automationBlocklist: [...(current.automationBlocklist || [])],
     pausedChats: [...(current.pausedChats || [])],
     pausedUntil: { ...(current.pausedUntil || {}) },
+    contactNotes: { ...(current.contactNotes || {}) },
+    pinnedChats: [...(current.pinnedChats || [])],
+    quickReplies: Array.isArray(current.quickReplies) ? current.quickReplies.map((q) => ({ ...q })) : [],
   };
   if (typeof patch.webhookUrl === 'string') next.webhookUrl = patch.webhookUrl.trim();
   if (typeof patch.webhookUrlToken === 'string') next.webhookUrlToken = patch.webhookUrlToken;
@@ -308,6 +311,41 @@ export function mergeSettings(
     } catch {
       // keep existing valid timezone
     }
+  }
+  if (patch.contactNotes && typeof patch.contactNotes === 'object') {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(patch.contactNotes)) {
+      if (typeof v !== 'string') continue;
+      const note = v.trim().slice(0, 500);
+      if (!note) continue;
+      try {
+        cleaned[jidToChatId(chatIdToJid(k))] = note;
+      } catch {
+        // ignore invalid chat key
+      }
+    }
+    next.contactNotes = cleaned;
+  }
+  if (patch.pinnedChats !== undefined) {
+    next.pinnedChats = normalizeChatIdList(patch.pinnedChats);
+  }
+  if (Array.isArray(patch.quickReplies)) {
+    const seen = new Set<string>();
+    const list: Array<{ id: string; shortcut: string; text: string }> = [];
+    for (const item of patch.quickReplies.slice(0, 50)) {
+      if (!item || typeof item !== 'object') continue;
+      const rawShortcut = String(item.shortcut || '').trim().toLowerCase().replace(/\s+/g, '');
+      const shortcut = rawShortcut ? (rawShortcut.startsWith('/') ? rawShortcut : `/${rawShortcut}`).slice(0, 24) : '';
+      const text = String(item.text || '').trim().slice(0, 2000);
+      if (!shortcut || !text || seen.has(shortcut)) continue;
+      seen.add(shortcut);
+      list.push({
+        id: String(item.id || `qr_${crypto.randomBytes(4).toString('hex')}`),
+        shortcut,
+        text,
+      });
+    }
+    next.quickReplies = list;
   }
   return next;
 }

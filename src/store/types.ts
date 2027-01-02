@@ -6,6 +6,8 @@ import type {
   OutgoingQueueJob,
   QueueJobStatus,
   QueueJobType,
+  ScheduledJobRecord,
+  StorageMode,
   WaCallRecord,
   WaContactRecord,
   WaInstanceRecord,
@@ -23,7 +25,7 @@ export interface MediaUploadResult {
 }
 
 export interface DataStore {
-  readonly mode: 'supabase' | 'local';
+  readonly mode: StorageMode;
   init(): Promise<void>;
 
   // Instances
@@ -145,7 +147,49 @@ export interface DataStore {
   listDueWebhookRetries(limit?: number): Promise<WebhookDeliveryRecord[]>;
   cancelPendingWebhookRetries(instanceId: number): Promise<number>;
 
-  // Stats for Deck
+  // Scheduled Jobs (Built-in Cron / AI News Digest / Scheduled Sends)
+  listScheduledJobs(instanceId?: number): Promise<ScheduledJobRecord[]>;
+  getScheduledJob(id: number): Promise<ScheduledJobRecord | null>;
+  createScheduledJob(input: {
+    instanceId: number;
+    jobKind: 'message' | 'ai_digest';
+    title: string;
+    chatId: string;
+    payload: Record<string, unknown>;
+    scheduleType: 'once' | 'daily';
+    runAt?: string | null;
+    cronTimes: string[];
+    timezone: string;
+    enabled: boolean;
+    nextRunAt: string;
+  }): Promise<ScheduledJobRecord>;
+  updateScheduledJob(
+    id: number,
+    patch: Partial<{
+      title: string;
+      chatId: string;
+      payload: Record<string, unknown>;
+      scheduleType: 'once' | 'daily';
+      runAt: string | null;
+      cronTimes: string[];
+      timezone: string;
+      enabled: boolean;
+      lastRunAt: string | null;
+      lastStatus: string | null;
+      nextRunAt: string;
+    }>
+  ): Promise<ScheduledJobRecord | null>;
+  deleteScheduledJob(id: number): Promise<boolean>;
+  listDueScheduledJobs(limit?: number): Promise<ScheduledJobRecord[]>;
+
+  // Maintenance / 1-click DB cleanup
+  purgeOldLogs(olderThanDays?: number): Promise<{
+    notifications: number;
+    deliveries: number;
+    media: number;
+  }>;
+
+  // Stats for Deck & Health Panel
   getStats(): Promise<{
     totalMessagesToday: number;
     outgoingToday: number;
@@ -155,6 +199,15 @@ export interface DataStore {
     pendingQueueCount: number;
     dbApproxMb: number;
     traffic7d: Array<{ day: string; out: number; inc: number }>;
+    hourlyHeatmap: number[];
+    latencySeries: Array<{ ts: string; ms: number; ok: boolean }>;
+    tableCounts: {
+      messages: number;
+      contacts: number;
+      notifications: number;
+      deliveries: number;
+      media: number;
+    };
   }>;
 
   // Media Storage (private bucket or local disk)

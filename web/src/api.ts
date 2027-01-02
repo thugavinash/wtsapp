@@ -5,6 +5,8 @@ import type {
   InstanceSettings,
   OverviewResponse,
   QueueJob,
+  ScheduledJob,
+  StorageMode,
   WaInstance,
   WebhookDelivery,
 } from './types';
@@ -44,7 +46,7 @@ export const api = {
     req<{
       requiresKey: boolean;
       authenticated: boolean;
-      storageMode: 'supabase' | 'local';
+      storageMode: StorageMode;
       publicBaseUrl: string;
     }>('/api/auth/status'),
   login: (key: string) =>
@@ -110,6 +112,35 @@ export const api = {
     req<WaInstance>(`/api/instances/${id}/chats/${encodeURIComponent(chatId)}/automation`, {
       method: 'POST',
       body: JSON.stringify({ action }),
+    }),
+  updateChatMeta: (id: number, chatId: string, patch: { pinned?: boolean; aiNote?: string }) =>
+    req<WaInstance>(`/api/instances/${id}/chats/${encodeURIComponent(chatId)}/meta`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  listScheduledJobs: (instanceId?: number) =>
+    req<ScheduledJob[]>(`/api/scheduler${instanceId ? `?instanceId=${instanceId}` : ''}`),
+  createScheduledJob: (input: {
+    instanceId: number;
+    jobKind: 'message' | 'ai_digest';
+    title: string;
+    chatId: string;
+    payload: Record<string, unknown>;
+    scheduleType: 'once' | 'daily';
+    runAt?: string | null;
+    cronTimes?: string[];
+    timezone?: string;
+    enabled?: boolean;
+  }) => req<ScheduledJob>('/api/scheduler', { method: 'POST', body: JSON.stringify(input) }),
+  updateScheduledJob: (id: number, patch: Partial<ScheduledJob>) =>
+    req<ScheduledJob>(`/api/scheduler/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  deleteScheduledJob: (id: number) => req<{ deleted: boolean }>(`/api/scheduler/${id}`, { method: 'DELETE' }),
+  runScheduledJob: (id: number) =>
+    req<{ ok: boolean; sentParts: number; preview: string }>(`/api/scheduler/${id}/run`, { method: 'POST' }),
+  purgeOldLogs: (olderThanDays = 3) =>
+    req<{ ok: boolean; notifications: number; deliveries: number; media: number }>('/api/system/purge', {
+      method: 'POST',
+      body: JSON.stringify({ olderThanDays }),
     }),
   listDeliveries: (instanceId?: number) =>
     req<WebhookDelivery[]>(`/api/webhooks/deliveries${instanceId ? `?instanceId=${instanceId}` : ''}`),

@@ -10,6 +10,7 @@ import type {
   OutgoingQueueJob,
   QueueJobStatus,
   QueueJobType,
+  ScheduledJobRecord,
   WaCallRecord,
   WaContactRecord,
   WaInstanceRecord,
@@ -31,6 +32,7 @@ interface LocalDbShape {
     webhook: number;
     call: number;
     stateHistory: number;
+    scheduled: number;
   };
   instances: WaInstanceRecord[];
   authKeys: Record<string, string>; // `${instanceId}::${keyId}` -> ciphertext
@@ -42,11 +44,12 @@ interface LocalDbShape {
   outgoingQueue: OutgoingQueueJob[];
   notifications: IncomingNotification[];
   webhookDeliveries: WebhookDeliveryRecord[];
+  scheduledJobs: ScheduledJobRecord[];
   mediaMeta: Record<string, string>; // key -> mimeType
 }
 
 const emptyDb = (): LocalDbShape => ({
-  seq: { instance: 1101, message: 1, queue: 1, notification: 1, webhook: 1, call: 1, stateHistory: 1 },
+  seq: { instance: 1101, message: 1, queue: 1, notification: 1, webhook: 1, call: 1, stateHistory: 1, scheduled: 1 },
   instances: [],
   authKeys: {},
   messages: [],
@@ -57,6 +60,7 @@ const emptyDb = (): LocalDbShape => ({
   outgoingQueue: [],
   notifications: [],
   webhookDeliveries: [],
+  scheduledJobs: [],
   mediaMeta: {},
 });
 
@@ -869,6 +873,108 @@ export class LocalStore implements DataStore {
     return count;
   }
 
+  // ---- Scheduled Jobs ----
+  async listScheduledJobs(instanceId?: number): Promise<ScheduledJobRecord[]> {
+    const jobs = this.db.scheduledJobs || [];
+    return jobs
+      .filter((j) => (instanceId ? j.instanceId === instanceId : true))
+      .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))
+      .map((j) => ({ ...j }));
+  }
+
+  async getScheduledJob(id: number): Promise<ScheduledJobRecord | null> {
+    const found = (this.db.scheduledJobs || []).find((j) => j.id === id);
+    return found ? { ...found } : null;
+  }
+
+  async createScheduledJob(input: {
+    instanceId: number;
+    jobKind: 'message' | 'ai_digest';
+    title: string;
+    chatId: string;
+    payload: Record<string, unknown>;
+    scheduleType: 'once' | 'daily';
+    runAt?: string | null;
+    cronTimes: string[];
+    timezone: string;
+    enabled: boolean;
+    nextRunAt: string;
+  }): Promise<ScheduledJobRecord> {
+    const now = new Date().toISOString();
+    if (!this.db.scheduledJobs) this.db.scheduledJobs = [];
+    if (!this.db.seq.scheduled) this.db.seq.scheduled = 1;
+    const job: ScheduledJobRecord = {
+      id: this.db.seq.scheduled++,
+      ...input,
+      runAt: input.runAt ?? null,
+      lastRunAt: null,
+      lastStatus: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.scheduledJobs.push(job);
+    this.scheduleSave();
+    return { ...job };
+  }
+
+  async updateScheduledJob(
+    id: number,
+    patch: Partial<{
+      title: string;
+      chatId: string;
+      payload: Record<string, unknown>;
+      scheduleType: 'once' | 'daily';
+      runAt: string | null;
+      cronTimes: string[];
+      timezone: string;
+      enabled: boolean;
+      lastRunAt: string | null;
+      lastStatus: string | null;
+      nextRunAt: string;
+    }>
+  ): Promise<ScheduledJobRecord | null> {
+    const found = (this.db.scheduledJobs || []).find((j) => j.id === id);
+    if (!found) return null;
+    Object.assign(found, patch, { updatedAt: new Date().toISOString() });
+    this.scheduleSave();
+    return { ...found };
+  }
+
+  async deleteScheduledJob(id: number): Promise<boolean> {
+    const jobs = this.db.scheduledJobs || [];
+    const idx = jobs.findIndex((j) => j.id === id);
+    if (idx === -1) return false;
+    jobs.splice(idx, 1);
+    this.scheduleSave();
+    return true;
+  }
+
+  async listDueScheduledJobs(limit = 10): Promise<ScheduledJobRecord[]> {
+    const now = Date.now();
+    return (this.db.scheduledJobs || [])
+      .filter((j) => j.enabled && Date.parse(j.nextRunAt) <= now)
+      .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))
+      .slice(0, limit)
+      .map((j) => ({ ...j }));
+  }
+
+  // ---- Maintenance ----
+  async purgeOldLogs(olderThanDays = 3): Promise<{ notifications: number; deliveries: number; media: number }> {
+    const cutoff = Date.now() - Math.max(0, olderThanDays) * 86_400_000;
+    const beforeN = this.db.notifications.length;
+    this.db.notifications = this.db.notifications.filter((n) => Date.parse(n.createdAt) >= cutoff);
+    const beforeD = this.db.webhookDeliveries.length;
+    this.db.webhookDeliveries = this.db.webhookDeliveries.filter(
+      (d) => !(d.status === 'delivered' || d.status === 'failed') || Date.parse(d.createdAt) >= cutoff
+    );
+    this.scheduleSave();
+    return {
+      notifications: beforeN - this.db.notifications.length,
+      deliveries: beforeD - this.db.webhookDeliveries.length,
+      media: 0,
+    };
+  }
+
   // ---- Stats ----
   async getStats() {
     const startOfDay = new Date();
@@ -876,6 +982,7 @@ export class LocalStore implements DataStore {
     const todayMs = startOfDay.getTime();
     let outToday = 0;
     let incToday = 0;
+    const hourlyHeatmap = new Array<number>(24).fill(0);
 
     const days: Array<{ day: string; key: string; out: number; inc: number }> = [];
     for (let i = 6; i >= 0; i--) {
@@ -893,11 +1000,16 @@ export class LocalStore implements DataStore {
       if (!activeIds.has(m.instanceId)) continue;
       // Use the actual WhatsApp message timestamp so old synced history isn't counted as "today"
       const tsMs = (m.timestampSec ? m.timestampSec * 1000 : Date.parse(m.createdAt));
+      const dObj = new Date(tsMs);
+      if (m.direction === 'incoming') {
+        const istHour = (dObj.getUTCHours() + 5 + Math.floor((dObj.getUTCMinutes() + 30) / 60)) % 24;
+        hourlyHeatmap[istHour]++;
+      }
       if (tsMs >= todayMs) {
         if (m.direction === 'outgoing') outToday++;
         else incToday++;
       }
-      const bucket = dayMap.get(new Date(tsMs).toISOString().slice(0, 10));
+      const bucket = dayMap.get(dObj.toISOString().slice(0, 10));
       if (bucket) {
         if (m.direction === 'outgoing') bucket.out++;
         else bucket.inc++;
@@ -913,6 +1025,15 @@ export class LocalStore implements DataStore {
         : 0;
     const successRate = totalWh > 0 ? Math.round((delivered.length / totalWh) * 1000) / 10 : 100;
     const approxBytes = Buffer.byteLength(JSON.stringify(this.db), 'utf8');
+    const latencySeries = [...activeDeliveries]
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 24)
+      .reverse()
+      .map((w) => ({
+        ts: w.createdAt,
+        ms: w.latencyMs || 0,
+        ok: w.status === 'delivered',
+      }));
 
     return {
       totalMessagesToday: outToday + incToday,
@@ -925,6 +1046,15 @@ export class LocalStore implements DataStore {
       ).length,
       dbApproxMb: Math.round((approxBytes / (1024 * 1024)) * 100) / 100,
       traffic7d: days.map(({ day, out, inc }) => ({ day, out, inc })),
+      hourlyHeatmap,
+      latencySeries,
+      tableCounts: {
+        messages: this.db.messages.length,
+        contacts: Object.keys(this.db.contacts).length,
+        notifications: this.db.notifications.length,
+        deliveries: this.db.webhookDeliveries.length,
+        media: Object.keys(this.db.mediaMeta).length,
+      },
     };
   }
 

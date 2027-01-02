@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { motion } from 'framer-motion';
 import { Download, Filter, RefreshCw, Send, Shield, Webhook, X } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -286,7 +287,11 @@ export function AutomationView({
               <Icon className={`h-3.5 w-3.5 ${active ? 'text-[var(--accent-text)]' : ''}`} />
               <span>{label}</span>
               {active && (
-                <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-t-full bg-[var(--accent)]" />
+                <motion.span
+                  layoutId="automation-tab-indicator"
+                  transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                  className="absolute inset-x-0 bottom-0 h-[2px] rounded-t-full bg-[var(--accent)]"
+                />
               )}
             </button>
           );

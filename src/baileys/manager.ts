@@ -222,7 +222,20 @@ export class BaileysManager {
     this.webhooks = webhooks;
     this.burstDebouncer = new MessageBurstDebouncer(
       (burst) => this.dispatchFlushedBurst(burst),
-      { debounceMs: 4000, maxWaitMs: 12_000 }
+      {
+        debounceMs: 4000,
+        maxWaitMs: 12_000,
+        onPending: (evt) => {
+          this.webhooks.emitLive({
+            type: 'burst',
+            instanceId: evt.instanceId,
+            tag: 'IN',
+            summary: `Buffering ${evt.count} rapid msg${evt.count > 1 ? 's' : ''}`,
+            meta: `${Math.ceil(evt.waitMs / 1000)}s`,
+            payload: { chatId: evt.chatId, count: evt.count, waitMs: evt.waitMs, expiresAt: evt.expiresAt },
+          });
+        },
+      }
     );
   }
 
@@ -240,9 +253,13 @@ export class BaileysManager {
     if (burst.quotedMessage) {
       messageData.quotedMessage = burst.quotedMessage;
     }
+    const aiNote = latest.settings.contactNotes?.[burst.chatId];
     await this.webhooks.dispatch(latest, 'incomingMessageReceived', {
       idMessage: burst.idMessage,
-      senderData: burst.senderData,
+      senderData: {
+        ...burst.senderData,
+        ...(aiNote ? { aiNote } : {}),
+      },
       messageData,
     });
   }
@@ -505,11 +522,18 @@ export class BaileysManager {
         }
       }
 
+      // Only merge pairs that actually still have unmerged @lid rows/messages or missing lid link
+      const existingContactById = new Map(contacts.map((c) => [c.chatId, c]));
+      const lidMessageChats = new Set(recent.filter((m) => m.chatId.endsWith('@lid')).map((m) => m.chatId));
       let merged = 0;
       for (const [lid, pn] of knownLidToPn.entries()) {
-        if (lid && pn && lid !== pn) {
-          merged += await this.store.mergeChatAlias(instanceId, lid, pn).catch(() => 0);
-        }
+        if (!lid || !pn || lid === pn) continue;
+        const hasOldContact = existingContactById.has(lid);
+        const hasOldMsg = lidMessageChats.has(lid);
+        const pnContact = existingContactById.get(pn);
+        const needsLink = !pnContact || pnContact.lid !== lid;
+        if (!hasOldContact && !hasOldMsg && !needsLink) continue;
+        merged += await this.store.mergeChatAlias(instanceId, lid, pn).catch(() => 0);
       }
       if (merged > 0) {
         logger.info({ instanceId, merged, pairs: knownLidToPn.size }, 'Consolidated duplicate @lid chat rows into real phone numbers');
@@ -1199,6 +1223,7 @@ export class BaileysManager {
           if (!fromMe) {
             this.burstDebouncer.flushChat(instanceId, chatId);
           }
+          const aiNote = current.settings.contactNotes?.[chatId];
           await this.webhooks.dispatch(current, webhookType, {
             idMessage: msgId,
             senderData: {
@@ -1206,6 +1231,7 @@ export class BaileysManager {
               sender: senderJid,
               senderName: m.pushName || '',
               chatName: m.pushName || chatId.split('@')[0],
+              ...(aiNote ? { aiNote } : {}),
             },
             messageData,
           });

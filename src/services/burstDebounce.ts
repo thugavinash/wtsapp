@@ -33,6 +33,14 @@ interface PendingBucket {
   items: BurstMessageItem[];
 }
 
+export interface BurstStateEvent {
+  instanceId: number;
+  chatId: string;
+  count: number;
+  waitMs: number;
+  expiresAt: number;
+}
+
 /**
  * Sliding-window debouncer for fast back-to-back incoming WhatsApp text messages.
  * Waits `debounceMs` after the LAST message in a burst (capped at `maxWaitMs` from the FIRST)
@@ -43,12 +51,14 @@ export class MessageBurstDebouncer {
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
   private readonly onFlush: (burst: FlushedBurst) => void | Promise<void>;
+  private readonly onPending?: (evt: BurstStateEvent) => void;
 
   constructor(
     onFlush: (burst: FlushedBurst) => void | Promise<void>,
-    options: { debounceMs?: number; maxWaitMs?: number } = {}
+    options: { debounceMs?: number; maxWaitMs?: number; onPending?: (evt: BurstStateEvent) => void } = {}
   ) {
     this.onFlush = onFlush;
+    this.onPending = options.onPending;
     this.debounceMs = options.debounceMs ?? 4000;
     this.maxWaitMs = options.maxWaitMs ?? 12_000;
   }
@@ -85,6 +95,13 @@ export class MessageBurstDebouncer {
       return;
     }
     const waitMs = Math.min(this.debounceMs, remainingCap);
+    this.onPending?.({
+      instanceId,
+      chatId: item.senderData.chatId,
+      count: bucket.items.length,
+      waitMs,
+      expiresAt: now + waitMs,
+    });
     bucket.timer = setTimeout(() => this.flushKey(k), waitMs);
   }
 
