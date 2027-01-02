@@ -1,5 +1,5 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { motion, MotionConfig } from 'framer-motion';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import {
   CalendarClock,
   LayoutGrid,
@@ -74,6 +74,8 @@ export function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
   const [activeBursts, setActiveBursts] = useState<ActiveBurstMap>({});
+  const [statusFlash, setStatusFlash] = useState<{ label: string; tag: LiveEvent['tag'] } | null>(null);
+  const statusFlashTimer = useRef<number | null>(null);
   const [msgSeq, setMsgSeq] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -163,6 +165,12 @@ export function App() {
           }, waitMs + 250);
         }
         setLiveEvents((prev) => [evt, ...prev].slice(0, 40));
+        if (evt.id !== 'init' && (evt.type === 'burst' || evt.type === 'webhook' || evt.type === 'queue' || evt.type === 'message')) {
+          const compact = evt.meta ? `${evt.summary} · ${evt.meta}` : evt.summary;
+          setStatusFlash({ label: compact, tag: evt.tag });
+          if (statusFlashTimer.current) window.clearTimeout(statusFlashTimer.current);
+          statusFlashTimer.current = window.setTimeout(() => setStatusFlash(null), 3500);
+        }
         if (evt.type === 'state') void loadOverview();
         if (evt.type === 'message' || evt.tag === 'IN' || evt.tag === 'OUT') {
           setMsgSeq((n) => n + 1);
@@ -473,7 +481,7 @@ export function App() {
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Single Minimal Top Bar (no triple title repetition!) */}
-        <header className="sticky top-0 z-30 flex h-[52px] items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)]/90 px-4 backdrop-blur-md sm:px-6">
+        <header className="sticky top-0 z-30 flex h-[52px] items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)]/90 px-3 backdrop-blur-md sm:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
@@ -490,40 +498,74 @@ export function App() {
             </span>
             <span className="hidden text-[var(--muted)] sm:inline">/</span>
             {overview && overview.instances.length > 0 ? (
-              <div className="flex min-w-0 items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--card)] py-0.5 pl-2.5 pr-1.5">
+              <motion.div
+                layout
+                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                className={`flex max-w-[56vw] min-w-0 items-center gap-2 overflow-hidden rounded-full border py-1 pl-2.5 pr-2 transition-colors sm:max-w-[340px] ${
+                  statusFlash
+                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
+                    : 'border-[var(--border-strong)] bg-[var(--card)]'
+                }`}
+              >
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    activeInstance?.state === 'authorized'
+                    statusFlash
+                      ? 'radar-dot bg-[var(--accent)]'
+                      : activeInstance?.state === 'authorized'
                       ? 'bg-[var(--ok-dot)]'
                       : 'bg-[var(--warn-dot)]'
                   }`}
                 />
-                {overview.instances.length > 1 ? (
-                  <select
-                    value={activeInstance?.id ?? ''}
-                    onChange={(e) => setSelectedId(Number(e.target.value))}
-                    className="max-w-[150px] truncate bg-transparent pr-1 font-mono text-[11px] text-[var(--fg-secondary)] focus:outline-none"
-                  >
-                    {overview.instances.map((i) => (
-                      <option key={i.id} value={i.id} className="bg-[#101014]">
-                        {i.name} (#{i.id})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className="truncate font-mono text-[11px] text-[var(--fg-secondary)]">
-                    {activeInstance?.phoneNumber
-                      ? `+${activeInstance.phoneNumber}`
-                      : `${activeInstance?.name} (#${activeInstance?.id})`}
-                  </span>
-                )}
-              </div>
+                <AnimatePresence mode="wait" initial={false}>
+                  {statusFlash ? (
+                    <motion.span
+                      key={statusFlash.label}
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }}
+                      transition={{ duration: 0.16 }}
+                      className="truncate font-mono text-[10px] font-medium text-[var(--accent-text)] sm:text-[11px]"
+                    >
+                      {statusFlash.label}
+                    </motion.span>
+                  ) : (
+                    <motion.div
+                      key="idle-line"
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }}
+                      transition={{ duration: 0.16 }}
+                      className="flex min-w-0 items-center"
+                    >
+                      {overview.instances.length > 1 ? (
+                        <select
+                          value={activeInstance?.id ?? ''}
+                          onChange={(e) => setSelectedId(Number(e.target.value))}
+                          className="max-w-[140px] truncate bg-transparent pr-1 font-mono text-[11px] text-[var(--fg-secondary)] focus:outline-none"
+                        >
+                          {overview.instances.map((i) => (
+                            <option key={i.id} value={i.id} className="bg-[#101014]">
+                              {i.name} (#{i.id})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="truncate font-mono text-[11px] text-[var(--fg-secondary)]">
+                          {activeInstance?.phoneNumber
+                            ? `+${activeInstance.phoneNumber}`
+                            : `${activeInstance?.name} (#${activeInstance?.id})`}
+                        </span>
+                      )}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </motion.div>
             ) : (
               <span className="font-mono text-[11px] text-[var(--muted)]">No number</span>
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
@@ -571,8 +613,8 @@ export function App() {
           key={view}
           className={`view-enter mx-auto w-full flex-1 ${
             isChats
-              ? 'max-w-[1680px] px-0 pb-[68px] pt-0 sm:px-3 sm:pt-3 md:pb-3'
-              : 'max-w-[1400px] px-4 pb-28 pt-6 sm:px-7 md:pb-12'
+              ? 'max-w-[1680px] px-0 pb-[calc(60px+env(safe-area-inset-bottom))] pt-0 sm:px-3 sm:pt-3 md:pb-3'
+              : 'max-w-[1400px] px-3.5 pb-[calc(86px+env(safe-area-inset-bottom))] pt-5 sm:px-7 sm:pt-6 md:pb-12'
           }`}
         >
           {loading || !overview ? (
@@ -660,6 +702,7 @@ export function App() {
               activeInstance={activeInstance}
               liveMessageSeq={msgSeq}
               activeBursts={activeBursts}
+              recentEvents={liveEvents}
               onSelectInstance={setSelectedId}
               onOpenAutomation={() => setView('automation')}
               onRefresh={() => void loadOverview()}
@@ -685,7 +728,7 @@ export function App() {
                 setView(id);
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
-              className={`relative flex min-h-[62px] flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
+              className={`relative flex min-h-[60px] flex-1 flex-col items-center justify-center gap-1 px-0.5 text-[10px] font-medium transition sm:text-[11px] ${
                 active ? 'text-[var(--accent-text)]' : 'text-[var(--muted)]'
               }`}
             >
@@ -693,11 +736,11 @@ export function App() {
                 <motion.span
                   layoutId="mobile-nav-indicator"
                   transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                  className="absolute inset-x-2.5 top-0 h-[2.5px] rounded-b-full bg-[var(--accent)]"
+                  className="absolute inset-x-2 top-0 h-[2.5px] rounded-b-full bg-[var(--accent)]"
                 />
               )}
-              <Icon className="h-5 w-5 shrink-0" />
-              <span className="leading-none">{short}</span>
+              <Icon className="h-[19px] w-[19px] shrink-0" />
+              <span className="whitespace-nowrap leading-none">{short}</span>
             </button>
           );
         })}

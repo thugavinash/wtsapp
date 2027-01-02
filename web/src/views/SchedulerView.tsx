@@ -222,7 +222,7 @@ export function SchedulerView({
       </div>
 
       {/* Sliding layoutId Tab Bar */}
-      <div className="surface-inset inline-flex flex-wrap gap-1 rounded-xl p-1">
+      <div className="surface-inset no-scrollbar flex w-full gap-1 overflow-x-auto rounded-xl p-1 sm:inline-flex sm:w-auto">
         {([
           { id: 'jobs', label: 'AI Digest & Jobs', Icon: CalendarClock },
           { id: 'templates', label: 'Quick Replies', Icon: MessageSquareText },
@@ -234,7 +234,7 @@ export function SchedulerView({
               key={id}
               type="button"
               onClick={() => setTab(id)}
-              className={`relative inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+              className={`relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition sm:px-3.5 ${
                 active ? 'text-[var(--fg)]' : 'text-[var(--muted)] hover:text-[var(--fg-secondary)]'
               }`}
             >

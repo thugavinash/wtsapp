@@ -106,6 +106,7 @@ export interface WebhookDelivery {
   instanceId: number;
   webhookType: string;
   targetUrl: string;
+  payload?: Record<string, unknown>;
   status: 'pending' | 'delivered' | 'retrying' | 'failed';
   responseCode?: number | null;
   latencyMs?: number | null;

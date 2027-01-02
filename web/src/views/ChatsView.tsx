@@ -5,7 +5,9 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  ChevronDown,
   Clock,
+  Copy,
   Download,
   Megaphone,
   MessageSquare,
@@ -25,7 +27,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { BurstRing, ImageLightbox, VoiceWaveformPlayer } from '../components/MotionPrimitives';
-import type { ChatMessage, ChatSummary, QueueJob, WaInstance } from '../types';
+import type { ChatMessage, ChatSummary, LiveEvent, QueueJob, WaInstance, WebhookDelivery } from '../types';
 
 export type ActiveBurstMap = Record<string, { count: number; waitMs: number; expiresAt: number }>;
 
@@ -189,6 +191,7 @@ export function ChatsView({
   activeInstance,
   liveMessageSeq = 0,
   activeBursts = {},
+  recentEvents = [],
   onSelectInstance,
   onOpenAutomation,
   onRefresh,
@@ -198,6 +201,7 @@ export function ChatsView({
   activeInstance: WaInstance | null;
   liveMessageSeq?: number;
   activeBursts?: ActiveBurstMap;
+  recentEvents?: LiveEvent[];
   onSelectInstance: (id: number) => void;
   onOpenAutomation: () => void;
   onRefresh: () => void;
@@ -219,6 +223,8 @@ export function ChatsView({
   const [lightbox, setLightbox] = useState<{ src: string; name?: string } | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [savingNote, setSavingNote] = useState(false);
+  const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [expandedTrailId, setExpandedTrailId] = useState<string | null>(null);
 
   // Drag-resizable desktop pane widths
   const [listWidth, setListWidth] = useState(() => readStoredWidth('pb_chat_list_w', 308));
@@ -262,14 +268,16 @@ export function ChatsView({
   const loadData = useCallback(async () => {
     if (!activeInstance) return;
     const currentChat = activeChatIdRef.current;
-    const [c, q, m] = await Promise.all([
+    const [c, q, m, d] = await Promise.all([
       api.listChats(activeInstance.id).catch(() => []),
       api.listQueue(activeInstance.id).catch(() => []),
       currentChat ? api.listChatMessages(activeInstance.id, currentChat).catch(() => null) : Promise.resolve(null),
+      api.listDeliveries(activeInstance.id).catch(() => null),
     ]);
     setChats(c);
     setQueueJobs(q);
     if (m) setMessages(m);
+    if (d) setDeliveries(d);
     const firstActive = c.find((x) => !isChannelId(x.chatId) && x.messageCount > 0) || c[0];
     if (!currentChat && firstActive && window.innerWidth >= 1024) setActiveChatId(firstActive.chatId);
   }, [activeInstance?.id]);
@@ -371,6 +379,26 @@ export function ChatsView({
     () => chats.find((c) => c.chatId === activeChatId) || null,
     [chats, activeChatId]
   );
+
+  // Build Inline AI Thought Trail indexed by WhatsApp message ID
+  const trailByMsgId = useMemo(() => {
+    const map = new Map<string, WebhookDelivery>();
+    if (!activeChatId) return map;
+    for (const d of deliveries) {
+      const p = d.payload as { idMessage?: string; chatId?: string; senderData?: { chatId?: string } } | undefined;
+      const dChat = p?.senderData?.chatId || p?.chatId || '';
+      if (dChat !== activeChatId || !p?.idMessage) continue;
+      if (!map.has(p.idMessage)) map.set(p.idMessage, d);
+    }
+    return map;
+  }, [deliveries, activeChatId]);
+
+  const skippedForActive = useMemo(() => {
+    if (!activeChatId) return [];
+    return recentEvents
+      .filter((e) => e.tag === 'SYS' && e.summary.includes('Skipped') && e.summary.includes(activeChatId))
+      .slice(0, 2);
+  }, [recentEvents, activeChatId]);
 
   if (!activeInstance) {
     return (
@@ -652,7 +680,7 @@ export function ChatsView({
   );
 
   return (
-    <div className="flex h-[calc(100dvh-122px)] min-h-[480px] flex-col overflow-hidden bg-[var(--card)] sm:rounded-xl sm:border sm:border-[var(--border)] md:h-[calc(100dvh-80px)]">
+    <div className="flex h-[calc(100dvh-112px-env(safe-area-inset-bottom))] min-h-[420px] flex-col overflow-hidden bg-[var(--card)] sm:rounded-xl sm:border sm:border-[var(--border)] md:h-[calc(100dvh-80px)]">
       {paneTab === 'chats' ? (
         <div className="flex min-h-0 flex-1">
           {/* PANE 1: Resizable Conversation List */}
@@ -786,7 +814,7 @@ export function ChatsView({
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-1.5">
+            <div className="scroll-fade flex-1 overflow-y-auto p-1.5">
               {filteredChats.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 px-5 py-16 text-center">
                   <MessageSquare className="h-6 w-6 text-[var(--muted)]" />
@@ -958,7 +986,8 @@ export function ChatsView({
               )}
             </div>
 
-            <div ref={threadRef} className="chat-wallpaper flex-1 space-y-1.5 overflow-y-auto px-3 py-4 sm:px-6">
+            <div className="relative flex min-h-0 flex-1 flex-col">
+            <div ref={threadRef} className="chat-wallpaper flex-1 space-y-1.5 overflow-y-auto px-3 pb-24 pt-3 sm:px-6 sm:pb-24">
               {messages.length === 0 ? (
                 <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center text-xs text-[var(--muted)]">
                   <MessageSquare className="h-6 w-6 opacity-40" />
@@ -977,12 +1006,18 @@ export function ChatsView({
                   const mediaUrl = m.mediaUrl ? api.mediaSrc(activeInstance.id, m.mediaUrl) : null;
                   const isImg = Boolean(mediaUrl && m.mediaMime?.startsWith('image/'));
                   const isAudio = Boolean(mediaUrl && (m.mediaMime?.startsWith('audio/') || m.messageType === 'audioMessage'));
+                  const trail = trailByMsgId.get(m.messageId);
+                  const trailKey = trail ? `wh_${trail.id}` : '';
+                  const isTrailOpen = Boolean(trailKey && expandedTrailId === trailKey);
+                  const batchedCount = Number(
+                    (trail?.payload as { messageData?: { batchedCount?: number } } | undefined)?.messageData?.batchedCount || 0
+                  );
 
                   return (
                     <div key={m.messageId}>
                       {showDate && (
-                        <div className="my-3 flex justify-center">
-                          <span className="rounded-full bg-[var(--elevated)] px-3 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                        <div className="sticky top-2 z-10 my-3 flex justify-center">
+                          <span className="glass-floating rounded-full px-3 py-0.5 font-mono text-[10px] text-[var(--fg-secondary)]">
                             {day}
                           </span>
                         </div>
@@ -991,8 +1026,21 @@ export function ChatsView({
                         initial={{ opacity: 0, y: 6, scale: 0.98 }}
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                        className={`flex ${isOut ? 'justify-end' : 'justify-start'}`}
+                        className={`group flex items-end gap-1.5 ${isOut ? 'justify-end' : 'justify-start'}`}
                       >
+                        {isOut && m.textContent && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(m.textContent || '');
+                              onNotify('Copied message');
+                            }}
+                            aria-label="Copy message"
+                            className="mb-1 rounded-md border border-[var(--border)] bg-[var(--card)] p-1 text-[var(--muted)] opacity-0 transition hover:text-[var(--fg)] group-hover:opacity-100 focus:opacity-100"
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                        )}
                         <div
                           className={`max-w-[85%] space-y-1.5 rounded-2xl px-3.5 py-2 text-[13px] leading-snug sm:max-w-[68%] ${
                             isOut
@@ -1045,68 +1093,168 @@ export function ChatsView({
                             {isOut && <MessageTick status={m.status} />}
                           </div>
                         </div>
+                        {!isOut && m.textContent && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(m.textContent || '');
+                              onNotify('Copied message');
+                            }}
+                            aria-label="Copy message"
+                            className="mb-1 rounded-md border border-[var(--border)] bg-[var(--card)] p-1 text-[var(--muted)] opacity-0 transition hover:text-[var(--fg)] group-hover:opacity-100 focus:opacity-100"
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                        )}
                       </motion.div>
+
+                      {/* Inline AI Thought Trail pill */}
+                      {trail && (
+                        <div className={`mt-1 flex flex-col ${isOut ? 'items-end' : 'items-start'}`}>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedTrailId(isTrailOpen ? null : trailKey)}
+                            className={`inline-flex max-w-[90%] items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition ${
+                              trail.status === 'delivered'
+                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                                : trail.status === 'failed'
+                                ? 'border-[var(--err-border)] bg-[var(--err-bg)] text-[var(--err-fg)]'
+                                : 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]'
+                            }`}
+                          >
+                            <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">
+                              {batchedCount > 1 ? `Batched ${batchedCount} · ` : ''}
+                              n8n {trail.responseCode || trail.status}
+                              {trail.latencyMs ? ` · ${trail.latencyMs}ms` : ''}
+                            </span>
+                            <ChevronDown className={`h-2.5 w-2.5 shrink-0 transition-transform ${isTrailOpen ? 'rotate-180' : ''}`} />
+                          </button>
+                          <AnimatePresence>
+                            {isTrailOpen && (
+                              <motion.div
+                                initial={{ opacity: 0, height: 0 }}
+                                animate={{ opacity: 1, height: 'auto' }}
+                                exit={{ opacity: 0, height: 0 }}
+                                className="mt-1 w-full max-w-[440px] overflow-hidden"
+                              >
+                                <div className="surface-inset space-y-2 rounded-xl p-2.5 font-mono text-[10px]">
+                                  <div className="flex items-center justify-between gap-2 text-[var(--muted)]">
+                                    <span className="truncate">{trail.webhookType} · {trail.status}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard?.writeText(JSON.stringify(trail.payload || {}, null, 2));
+                                        onNotify('Copied webhook JSON');
+                                      }}
+                                      className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[var(--fg-secondary)] hover:text-[var(--fg)]"
+                                    >
+                                      <Copy className="h-2.5 w-2.5" /> JSON
+                                    </button>
+                                  </div>
+                                  <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-black/40 p-2 text-[10px] text-[var(--fg-secondary)]">
+                                    {JSON.stringify(trail.payload || {}, null, 2)}
+                                  </pre>
+                                </div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                      )}
                     </div>
                   );
                 })
               )}
+
+              {/* Live Active Burst or Recent Skipped AI Pill */}
+              {activeChatId && activeBursts[activeChatId] && (
+                <motion.div
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="flex justify-start pt-1"
+                >
+                  <div className="inline-flex items-center gap-2 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 font-mono text-[10px] text-[var(--accent-text)]">
+                    <BurstRing
+                      expiresAt={activeBursts[activeChatId].expiresAt}
+                      durationMs={activeBursts[activeChatId].waitMs}
+                      count={activeBursts[activeChatId].count}
+                    />
+                    <span>
+                      Batching {activeBursts[activeChatId].count} rapid msg{activeBursts[activeChatId].count > 1 ? 's' : ''} before n8n...
+                    </span>
+                  </div>
+                </motion.div>
+              )}
+              {skippedForActive.map((evt) => (
+                <div key={evt.id} className="flex justify-center pt-1">
+                  <span className="rounded-full border border-[var(--border-strong)] bg-black/45 px-2.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                    AI skipped · {evt.meta || 'filtered'}
+                  </span>
+                </div>
+              ))}
             </div>
 
-            {/* Composer + Quick Reply `/` Popup */}
-            <div className="relative shrink-0 border-t border-[var(--border)] bg-[var(--card)] px-3 py-2.5 sm:px-4">
-              <AnimatePresence>
-                {matchingQuickReplies.length > 0 && activeChatId && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 4 }}
-                    transition={{ duration: 0.14 }}
-                    className="panel absolute bottom-full left-3 right-3 z-20 mb-2 max-h-48 overflow-y-auto rounded-xl p-1.5 shadow-2xl sm:left-4 sm:right-auto sm:w-96"
-                  >
-                    <div className="px-2 py-1 font-mono text-[10px] text-[var(--muted)]">
-                      Quick Replies (manage in Scheduler)
-                    </div>
-                    {matchingQuickReplies.map((tpl) => (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => setDraftMsg(tpl.text)}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition hover:bg-[var(--accent-soft)]"
-                      >
-                        <span className="shrink-0 font-mono font-semibold text-[var(--accent-text)]">
-                          {tpl.shortcut}
-                        </span>
-                        <span className="truncate text-[var(--fg-secondary)]">{tpl.text}</span>
-                      </button>
-                    ))}
-                  </motion.div>
-                )}
-              </AnimatePresence>
+            {/* Floating Frosted Glass Composer */}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 p-2.5 sm:p-3.5">
+              <div className="pointer-events-auto relative mx-auto max-w-4xl">
+                <AnimatePresence>
+                  {matchingQuickReplies.length > 0 && activeChatId && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: 4 }}
+                      transition={{ duration: 0.14 }}
+                      className="glass-floating absolute bottom-full left-0 right-0 z-30 mb-2 max-h-48 overflow-y-auto rounded-2xl p-1.5 sm:right-auto sm:w-96"
+                    >
+                      <div className="px-2.5 py-1 font-mono text-[10px] text-[var(--muted)]">
+                        Quick Replies (manage in Scheduler)
+                      </div>
+                      {matchingQuickReplies.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => setDraftMsg(tpl.text)}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition hover:bg-[var(--accent-soft)]"
+                        >
+                          <span className="shrink-0 font-mono font-semibold text-[var(--accent-text)]">
+                            {tpl.shortcut}
+                          </span>
+                          <span className="truncate text-[var(--fg-secondary)]">{tpl.text}</span>
+                        </button>
+                      ))}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
 
-              <form onSubmit={handleSend} className="flex items-center gap-2">
-                <input
-                  value={draftMsg}
-                  onChange={(e) => setDraftMsg(e.target.value)}
-                  placeholder={
-                    !activeChatId
-                      ? 'Select a chat first...'
-                      : isAuth
-                      ? `Message ${activeDisplayName}... (type / for shortcuts)`
-                      : 'Scan QR in Numbers to send messages'
-                  }
-                  disabled={!activeChatId && !newChatId}
-                  className="input-field flex-1 rounded-full px-4 py-2 text-[13px] disabled:opacity-40"
-                />
-                <button
-                  type="submit"
-                  disabled={!draftMsg.trim() || (!activeChatId && !newChatId)}
-                  className="btn-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-full sm:w-auto sm:gap-1.5 sm:px-4"
-                  aria-label="Send message"
+                <form
+                  onSubmit={handleSend}
+                  className="glass-floating flex items-center gap-2 rounded-2xl px-2.5 py-2"
                 >
-                  <Send className="h-3.5 w-3.5" />
-                  <span className="hidden text-xs sm:inline">Send</span>
-                </button>
-              </form>
+                  <input
+                    value={draftMsg}
+                    onChange={(e) => setDraftMsg(e.target.value)}
+                    placeholder={
+                      !activeChatId
+                        ? 'Select a chat first...'
+                        : isAuth
+                        ? `Message ${activeDisplayName}... (/ shortcuts)`
+                        : 'Scan QR in Numbers to send'
+                    }
+                    disabled={!activeChatId && !newChatId}
+                    className="min-w-0 flex-1 bg-transparent px-2 py-1 text-base text-[var(--fg)] placeholder:text-zinc-500 focus:outline-none disabled:opacity-40 sm:text-[13px]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!draftMsg.trim() || (!activeChatId && !newChatId)}
+                    className="btn-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-xl sm:w-auto sm:gap-1.5 sm:px-4"
+                    aria-label="Send message"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span className="hidden text-xs sm:inline">Send</span>
+                  </button>
+                </form>
+              </div>
+            </div>
             </div>
           </div>
 
