@@ -35,6 +35,20 @@ function safeDecodeParam(raw: string): string | null {
   }
 }
 
+function parsePositiveInt(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function requireValidId(req: Request, res: Response, raw = req.params.id): number | null {
+  const id = parsePositiveInt(raw);
+  if (id === null) {
+    res.status(400).json({ error: 'Invalid numeric ID' });
+    return null;
+  }
+  return id;
+}
+
 function isAuthorizedRequest(req: Request): boolean {
   if (!config.adminApiKey) return !config.isProd;
 
@@ -150,7 +164,8 @@ export function createAdminRouter(deps: {
   router.use(requireAdminAuth);
 
   router.get('/audit', (req, res) => {
-    const limit = Number(req.query.limit || 50);
+    const raw = Number(req.query.limit || 50);
+    const limit = Number.isFinite(raw) ? Math.min(200, Math.max(1, Math.round(raw))) : 50;
     res.json(audit.list(limit));
   });
 
@@ -265,7 +280,8 @@ export function createAdminRouter(deps: {
 
   router.patch('/instances/:id/settings', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const inst = await store.getInstance(id);
       if (!inst) {
         res.status(404).json({ error: 'Instance not found' });
@@ -295,7 +311,8 @@ export function createAdminRouter(deps: {
   });
 
   router.get('/instances/:id/qr', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     const inst = await store.getInstance(id);
     if (!inst) {
       res.status(404).json({ error: 'Instance not found' });
@@ -322,7 +339,8 @@ export function createAdminRouter(deps: {
 
   router.post('/instances/:id/rotate-token', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const inst = await store.getInstance(id);
       if (!inst) {
         res.status(404).json({ error: 'Instance not found' });
@@ -345,7 +363,8 @@ export function createAdminRouter(deps: {
 
   router.post('/instances/:id/pair', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const phone = normalizePhoneDigits(String(req.body?.phoneNumber || ''));
       if (!phone) {
         res.status(400).json({ error: 'phoneNumber is required' });
@@ -359,20 +378,23 @@ export function createAdminRouter(deps: {
   });
 
   router.post('/instances/:id/reboot', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     const resetAuth = req.query.reset === '1' || req.body?.reset === true;
     if (!config.isTest) void baileys.rebootInstance(id, resetAuth);
     res.json({ isReboot: true, resetAuth });
   });
 
   router.post('/instances/:id/logout', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     await baileys.logoutInstance(id);
     res.json({ isLogout: true });
   });
 
   router.delete('/instances/:id', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     await baileys.stopSocket(id);
     await Promise.all([
       store.clearOutgoingQueue(id),
@@ -388,7 +410,8 @@ export function createAdminRouter(deps: {
 
   router.post('/instances/:id/test-webhook', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const inst = await store.getInstance(id);
       if (!inst) {
         res.status(404).json({ error: 'Instance not found' });
@@ -409,13 +432,15 @@ export function createAdminRouter(deps: {
 
   // ---- Inbox / Chats ----
   router.get('/instances/:id/chats', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     const summaries = await store.listChatSummaries(id, 3000);
     res.json(summaries);
   });
 
   router.get('/instances/:id/chats/:chatId/messages', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     const decoded = safeDecodeParam(String(req.params.chatId));
     if (!decoded) {
       res.status(400).json({ error: 'Invalid chatId encoding' });
@@ -432,7 +457,8 @@ export function createAdminRouter(deps: {
 
   router.get('/instances/:id/avatar', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const rawChat = String(req.query.chatId || '').trim();
       if (!rawChat) {
         res.json({ urlAvatar: '' });
@@ -462,7 +488,8 @@ export function createAdminRouter(deps: {
 
   router.get('/instances/:id/media', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const key = String(req.query.key || '').trim();
       if (!key || key.includes('..') || !key.startsWith(`${id}/`)) {
         res.status(403).json({ error: 'Forbidden media path' });
@@ -483,7 +510,8 @@ export function createAdminRouter(deps: {
 
   router.post('/instances/:id/chats/:chatId/read', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const decoded = safeDecodeParam(String(req.params.chatId));
       if (!decoded) {
         res.json({ ok: false });
@@ -499,7 +527,8 @@ export function createAdminRouter(deps: {
 
   router.post('/instances/:id/send', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const chatId = String(req.body?.chatId || '').trim();
       const message = String(req.body?.message || '').trim();
       if (!chatId || !message) {
@@ -517,7 +546,8 @@ export function createAdminRouter(deps: {
   // 1-click per-chat AI/n8n automation control (pause, resume, allow, block)
   router.post('/instances/:id/chats/:chatId/automation', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const inst = await store.getInstance(id);
       if (!inst) {
         res.status(404).json({ error: 'Instance not found' });
@@ -586,7 +616,8 @@ export function createAdminRouter(deps: {
   // Per-chat AI note + pin/unpin favorite chat
   router.post('/instances/:id/chats/:chatId/meta', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const inst = await store.getInstance(id);
       if (!inst) {
         res.status(404).json({ error: 'Instance not found' });
@@ -622,14 +653,26 @@ export function createAdminRouter(deps: {
 
   // ---- Built-in Scheduler (AI News Digest & Scheduled Messages) ----
   router.get('/scheduler', async (req, res) => {
-    const instanceId = req.query.instanceId ? Number(req.query.instanceId) : undefined;
+    let instanceId: number | undefined;
+    if (req.query.instanceId !== undefined && req.query.instanceId !== '') {
+      const parsed = parsePositiveInt(req.query.instanceId);
+      if (parsed === null) {
+        res.status(400).json({ error: 'Invalid instanceId' });
+        return;
+      }
+      instanceId = parsed;
+    }
     const jobs = await store.listScheduledJobs(instanceId);
     res.json(jobs);
   });
 
   router.post('/scheduler', async (req, res) => {
     try {
-      const instanceId = Number(req.body?.instanceId);
+      const instanceId = parsePositiveInt(req.body?.instanceId);
+      if (instanceId === null) {
+        res.status(400).json({ error: 'Valid instanceId is required' });
+        return;
+      }
       const inst = await store.getInstance(instanceId);
       if (!inst) {
         res.status(404).json({ error: 'Instance not found' });
@@ -645,15 +688,40 @@ export function createAdminRouter(deps: {
       }
       const chatId = jidToChatId(chatIdToJid(rawChat));
       const timezone = String(req.body?.timezone || 'Asia/Kolkata').trim();
-      const cronTimes = Array.isArray(req.body?.cronTimes)
-        ? req.body.cronTimes.map(String).filter(Boolean)
-        : ['07:30', '19:30'];
-      const runAt = req.body?.runAt ? new Date(String(req.body.runAt)).toISOString() : null;
-      const nextRunAt =
-        scheduleType === 'once' && runAt
-          ? runAt
-          : computeNextDailyRun(cronTimes, timezone);
+      try {
+        Intl.DateTimeFormat('en-US', { timeZone: timezone });
+      } catch {
+        res.status(400).json({ error: `Invalid timezone: ${timezone}` });
+        return;
+      }
       const payload = (req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {}) as Record<string, unknown>;
+      if (jobKind === 'message' && !String(payload.message || '').trim()) {
+        res.status(400).json({ error: 'Message text is required for scheduled message jobs' });
+        return;
+      }
+      let cronTimes: string[] = [];
+      let runAt: string | null = null;
+      let nextRunAt: string;
+      if (scheduleType === 'once') {
+        const rawRunAt = req.body?.runAt ? String(req.body.runAt).trim() : '';
+        const parsedMs = rawRunAt ? Date.parse(rawRunAt) : NaN;
+        if (!rawRunAt || Number.isNaN(parsedMs)) {
+          res.status(400).json({ error: 'Valid runAt date/time is required for one-time jobs' });
+          return;
+        }
+        runAt = new Date(parsedMs).toISOString();
+        nextRunAt = runAt;
+      } else {
+        const rawTimes = Array.isArray(req.body?.cronTimes)
+          ? req.body.cronTimes.map((t: unknown) => String(t).trim()).filter((t: string) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(t))
+          : ['07:30', '19:30'];
+        if (rawTimes.length === 0) {
+          res.status(400).json({ error: 'Provide at least one valid HH:MM time for daily schedule' });
+          return;
+        }
+        cronTimes = rawTimes;
+        nextRunAt = computeNextDailyRun(cronTimes, timezone);
+      }
       const created = await store.createScheduledJob({
         instanceId,
         jobKind,
@@ -662,7 +730,7 @@ export function createAdminRouter(deps: {
         payload,
         scheduleType,
         runAt,
-        cronTimes: scheduleType === 'daily' ? cronTimes : [],
+        cronTimes,
         timezone,
         enabled: req.body?.enabled !== false,
         nextRunAt,
@@ -677,7 +745,8 @@ export function createAdminRouter(deps: {
 
   router.patch('/scheduler/:id', async (req, res) => {
     try {
-      const id = Number(req.params.id);
+      const id = requireValidId(req, res);
+      if (id === null) return;
       const existing = await store.getScheduledJob(id);
       if (!existing) {
         res.status(404).json({ error: 'Scheduled job not found' });
@@ -690,12 +759,42 @@ export function createAdminRouter(deps: {
       }
       if (req.body?.payload && typeof req.body.payload === 'object') patch.payload = req.body.payload;
       if (typeof req.body?.enabled === 'boolean') patch.enabled = req.body.enabled;
-      if (Array.isArray(req.body?.cronTimes)) {
-        const times = req.body.cronTimes.map(String).filter(Boolean);
-        patch.cronTimes = times;
-        patch.nextRunAt = computeNextDailyRun(times, String(req.body?.timezone || existing.timezone));
+      const nextTz =
+        typeof req.body?.timezone === 'string' && req.body.timezone.trim()
+          ? req.body.timezone.trim()
+          : existing.timezone;
+      try {
+        Intl.DateTimeFormat('en-US', { timeZone: nextTz });
+      } catch {
+        res.status(400).json({ error: `Invalid timezone: ${nextTz}` });
+        return;
       }
-      if (typeof req.body?.timezone === 'string' && req.body.timezone.trim()) patch.timezone = req.body.timezone.trim();
+      if (req.body?.timezone !== undefined) patch.timezone = nextTz;
+      const nextType =
+        req.body?.scheduleType === 'once' || req.body?.scheduleType === 'daily'
+          ? req.body.scheduleType
+          : existing.scheduleType;
+      patch.scheduleType = nextType;
+      if (nextType === 'once' && req.body?.runAt !== undefined) {
+        const parsedMs = Date.parse(String(req.body.runAt));
+        if (Number.isNaN(parsedMs)) {
+          res.status(400).json({ error: 'Invalid runAt date/time' });
+          return;
+        }
+        const iso = new Date(parsedMs).toISOString();
+        patch.runAt = iso;
+        patch.nextRunAt = iso;
+      } else if (nextType === 'daily' && Array.isArray(req.body?.cronTimes)) {
+        const times = req.body.cronTimes
+          .map((t: unknown) => String(t).trim())
+          .filter((t: string) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(t));
+        if (times.length === 0) {
+          res.status(400).json({ error: 'Provide at least one valid HH:MM time' });
+          return;
+        }
+        patch.cronTimes = times;
+        patch.nextRunAt = computeNextDailyRun(times, nextTz);
+      }
       const updated = await store.updateScheduledJob(id, patch);
       scheduler?.markDirty();
       res.json(updated);
@@ -705,17 +804,21 @@ export function createAdminRouter(deps: {
   });
 
   router.delete('/scheduler/:id', async (req, res) => {
-    const ok = await store.deleteScheduledJob(Number(req.params.id));
+    const id = requireValidId(req, res);
+    if (id === null) return;
+    const ok = await store.deleteScheduledJob(id);
     res.json({ deleted: ok });
   });
 
   router.post('/scheduler/:id/run', async (req, res) => {
     try {
+      const id = requireValidId(req, res);
+      if (id === null) return;
       if (!scheduler) {
         res.status(503).json({ error: 'Scheduler service not initialized' });
         return;
       }
-      const result = await scheduler.runNow(Number(req.params.id));
+      const result = await scheduler.runNow(id);
       res.json({ ok: true, ...result });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Run failed' });
@@ -740,24 +843,38 @@ export function createAdminRouter(deps: {
 
   // ---- Logs & Queues ----
   router.get('/webhooks/deliveries', async (req, res) => {
-    const instanceId = req.query.instanceId ? Number(req.query.instanceId) : undefined;
-    const rows = await store.listWebhookDeliveries(instanceId, 100);
+    let instanceId: number | undefined;
+    if (req.query.instanceId !== undefined && req.query.instanceId !== '') {
+      const parsed = parsePositiveInt(req.query.instanceId);
+      if (parsed === null) {
+        res.status(400).json({ error: 'Invalid instanceId' });
+        return;
+      }
+      instanceId = parsed;
+    }
+    const rawLimit = Number(req.query.limit || 100);
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.round(rawLimit))) : 100;
+    const rows = await store.listWebhookDeliveries(instanceId, limit);
     res.json(rows);
   });
 
   router.post('/webhooks/deliveries/:id/retry', async (req, res) => {
-    const result = await webhooks.attemptDelivery(Number(req.params.id));
+    const id = requireValidId(req, res);
+    if (id === null) return;
+    const result = await webhooks.attemptDelivery(id);
     res.json(result);
   });
 
   router.get('/instances/:id/queue', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     const jobs = await store.listPendingQueue(id, 100);
     res.json(jobs);
   });
 
   router.delete('/instances/:id/queue', async (req, res) => {
-    const id = Number(req.params.id);
+    const id = requireValidId(req, res);
+    if (id === null) return;
     const cleared = await store.clearOutgoingQueue(id);
     res.json({ cleared });
   });

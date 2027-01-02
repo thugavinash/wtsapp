@@ -11,6 +11,7 @@ process.env.ADMIN_API_KEY = 'test-admin-secret-12345';
 process.env.PARTNER_TOKEN = 'test-partner-secret-12345';
 process.env.ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 process.env.RATE_LIMIT_RPS = '100';
+process.env.ADMIN_RATE_LIMIT_RPS = '200';
 
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pingbox-test-'));
 process.env.LOCAL_DATA_DIR = tmpDir;
@@ -21,7 +22,7 @@ const { decryptString, encryptString } = await import('../src/crypto.js');
 const { MessageBurstDebouncer } = await import('../src/services/burstDebounce.js');
 const { OutgoingQueueService } = await import('../src/services/queue.js');
 const { RateLimiter } = await import('../src/services/rateLimit.js');
-const { computeNextDailyRun } = await import('../src/services/scheduler.js');
+const { computeNextDailyRun, parseRssItems } = await import('../src/services/scheduler.js');
 const { WebhookService } = await import('../src/services/webhooks.js');
 const { LocalStore } = await import('../src/store/localStore.js');
 const {
@@ -1025,5 +1026,70 @@ describe('HTTP Gateway Integration (Admin + Partner + Green-API)', () => {
     assert.equal(purgeRes.status, 200);
     const purged = (await purgeRes.json()) as { ok: boolean };
     assert.equal(purged.ok, true);
+  });
+
+  it('rejects non-numeric IDs, validates scheduler payloads, parses Atom feeds, and cleans jobs on delete', async () => {
+    const authHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret-12345' };
+
+    // Non-numeric IDs return 400 (never Postgres 500 NaN cast)
+    assert.equal((await fetch(`${baseUrl}/api/instances/abc/chats`, { headers: authHeaders })).status, 400);
+    assert.equal((await fetch(`${baseUrl}/api/scheduler?instanceId=abc`, { headers: authHeaders })).status, 400);
+    assert.equal((await fetch(`${baseUrl}/api/scheduler/abc`, { method: 'DELETE', headers: authHeaders })).status, 400);
+    assert.equal((await fetch(`${baseUrl}/api/webhooks/deliveries/abc/retry`, { method: 'POST', headers: authHeaders })).status, 400);
+
+    const inst = await store.createInstance({ name: 'Guard Line', apiToken: 'tok_guard_1' });
+
+    // One-time job without runAt rejected
+    const badOnce = await fetch(`${baseUrl}/api/scheduler`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        instanceId: inst.id,
+        jobKind: 'message',
+        chatId: '919876543210',
+        scheduleType: 'once',
+        payload: { message: 'hello' },
+      }),
+    });
+    assert.equal(badOnce.status, 400);
+
+    // Message job with empty text rejected
+    const badMsg = await fetch(`${baseUrl}/api/scheduler`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        instanceId: inst.id,
+        jobKind: 'message',
+        chatId: '919876543210',
+        scheduleType: 'daily',
+        cronTimes: ['07:30'],
+        payload: { message: '   ' },
+      }),
+    });
+    assert.equal(badMsg.status, 400);
+
+    // Atom <entry> feed parses cleanly alongside RSS 2.0
+    const atomXml = `<feed><entry><title>AI Launch</title><link href="https://example.com/ai-launch"/><summary>Summary text</summary><updated>2027-01-02T10:00:00Z</updated></entry></feed>`;
+    const parsed = parseRssItems(atomXml);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].title, 'AI Launch');
+    assert.equal(parsed[0].link, 'https://example.com/ai-launch');
+
+    // Soft-deleting an instance removes its scheduled jobs in LocalStore too
+    await store.createScheduledJob({
+      instanceId: inst.id,
+      jobKind: 'ai_digest',
+      title: 'Cleanup Check',
+      chatId: '919876543210@c.us',
+      payload: {},
+      scheduleType: 'daily',
+      cronTimes: ['07:30'],
+      timezone: 'Asia/Kolkata',
+      enabled: true,
+      nextRunAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    assert.equal((await store.listScheduledJobs(inst.id)).length, 1);
+    await store.softDeleteInstance(inst.id);
+    assert.equal((await store.listScheduledJobs(inst.id)).length, 0);
   });
 });

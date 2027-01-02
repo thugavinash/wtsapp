@@ -98,6 +98,14 @@ export function SchedulerView({
       onNotify('Enter a target WhatsApp number (e.g. 919876543210)');
       return;
     }
+    if (scheduleType === 'once' && !runAt) {
+      onNotify('Pick a Run Date & Time for one-time jobs');
+      return;
+    }
+    if (jobKind === 'message' && !msgText.trim()) {
+      onNotify('Enter message text to schedule');
+      return;
+    }
     try {
       const cronTimes = [timeA, timeB].filter((t) => /^\d{2}:\d{2}$/.test(t));
       await api.createScheduledJob({
@@ -642,7 +650,7 @@ export function SchedulerView({
                   onChange={(e) => setPurgeDays(Number(e.target.value))}
                   className="input-field rounded-md px-2 py-1 font-mono text-xs"
                 >
-                  <option value={0} className="bg-[#101014]">All (0d)</option>
+                  <option value={0} className="bg-[#101014]">All logs (media &gt;14d)</option>
                   <option value={1} className="bg-[#101014]">1 day</option>
                   <option value={3} className="bg-[#101014]">3 days</option>
                   <option value={7} className="bg-[#101014]">7 days</option>

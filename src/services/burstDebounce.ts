@@ -52,13 +52,20 @@ export class MessageBurstDebouncer {
   private readonly maxWaitMs: number;
   private readonly onFlush: (burst: FlushedBurst) => void | Promise<void>;
   private readonly onPending?: (evt: BurstStateEvent) => void;
+  private readonly onClear?: (info: { instanceId: number; chatId: string }) => void;
 
   constructor(
     onFlush: (burst: FlushedBurst) => void | Promise<void>,
-    options: { debounceMs?: number; maxWaitMs?: number; onPending?: (evt: BurstStateEvent) => void } = {}
+    options: {
+      debounceMs?: number;
+      maxWaitMs?: number;
+      onPending?: (evt: BurstStateEvent) => void;
+      onClear?: (info: { instanceId: number; chatId: string }) => void;
+    } = {}
   ) {
     this.onFlush = onFlush;
     this.onPending = options.onPending;
+    this.onClear = options.onClear;
     this.debounceMs = options.debounceMs ?? 4000;
     this.maxWaitMs = options.maxWaitMs ?? 12_000;
   }
@@ -114,11 +121,14 @@ export class MessageBurstDebouncer {
 
   cancelChat(instanceId: number, chatId: string): void {
     const prefix = `${instanceId}::${chatId}::`;
+    let cleared = false;
     for (const [k, b] of [...this.buckets.entries()]) {
       if (!k.startsWith(prefix)) continue;
       if (b.timer) clearTimeout(b.timer);
       this.buckets.delete(k);
+      cleared = true;
     }
+    if (cleared) this.onClear?.({ instanceId, chatId });
   }
 
   clearInstance(instanceId: number): void {
@@ -135,6 +145,7 @@ export class MessageBurstDebouncer {
     if (!bucket) return;
     if (bucket.timer) clearTimeout(bucket.timer);
     this.buckets.delete(k);
+    this.onClear?.({ instanceId: bucket.instanceId, chatId: bucket.chatId });
     if (bucket.items.length === 0) return;
 
     const last = bucket.items[bucket.items.length - 1];

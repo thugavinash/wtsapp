@@ -25,8 +25,9 @@ function decodeXmlEntities(str: string): string {
     .trim();
 }
 
-function parseRssItems(xml: string): Array<{ title: string; link: string; snippet: string; pubMs: number }> {
+export function parseRssItems(xml: string): Array<{ title: string; link: string; snippet: string; pubMs: number }> {
   const out: Array<{ title: string; link: string; snippet: string; pubMs: number }> = [];
+  // 1) RSS 2.0 <item> blocks
   const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   let m: RegExpExecArray | null;
   while ((m = itemRe.exec(xml)) !== null) {
@@ -40,15 +41,35 @@ function parseRssItems(xml: string): Array<{ title: string; link: string; snippe
     const snippet = tag('description').slice(0, 220);
     const pubRaw = tag('pubDate');
     const pubMs = pubRaw ? Date.parse(pubRaw) : Date.now();
-    if (title && link) {
+    if (title && /^https?:\/\//i.test(link)) {
       out.push({ title, link, snippet, pubMs: Number.isNaN(pubMs) ? Date.now() : pubMs });
+    }
+  }
+  // 2) Atom <entry> blocks (e.g. The Verge AI index.xml)
+  if (out.length === 0) {
+    const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+    while ((m = entryRe.exec(xml)) !== null) {
+      const block = m[1];
+      const tag = (name: string) => {
+        const r = new RegExp(`<${name}[^>]*>([\\s\\S]*?)<\\/${name}>`, 'i').exec(block);
+        return r ? decodeXmlEntities(r[1]) : '';
+      };
+      const linkMatch = /<link\b[^>]*href=["']([^"']+)["'][^>]*>/i.exec(block);
+      const title = tag('title');
+      const link = (linkMatch?.[1] || tag('link')).trim();
+      const snippet = (tag('summary') || tag('content')).slice(0, 220);
+      const pubRaw = tag('published') || tag('updated');
+      const pubMs = pubRaw ? Date.parse(pubRaw) : Date.now();
+      if (title && /^https?:\/\//i.test(link)) {
+        out.push({ title, link, snippet, pubMs: Number.isNaN(pubMs) ? Date.now() : pubMs });
+      }
     }
   }
   return out;
 }
 
 async function shortenUrl(url: string): Promise<string> {
-  if (!url || url.length <= 60) return url;
+  if (!url || !/^https?:\/\//i.test(url) || url.length <= 60) return url;
   const controller = new AbortController();
   const t = setTimeout(() => controller.abort(), 5000);
   try {
@@ -340,15 +361,16 @@ export class SchedulerService {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      const all = await this.store.listScheduledJobs();
-      const enabledCount = all.filter((j) => j.enabled).length;
-      if (enabledCount === 0) {
-        this.hasJobs = false;
-        return;
-      }
+      // Query ONLY due enabled jobs (hits partial index; avoids loading all JSONB payloads every 60s)
       const due = await this.store.listDueScheduledJobs(5);
       for (const job of due) {
         await this.executeJob(job, false);
+      }
+      if (due.length === 0) {
+        const all = await this.store.listScheduledJobs();
+        if (!all.some((j) => j.enabled)) {
+          this.hasJobs = false;
+        }
       }
     } catch (err) {
       logger.warn({ err }, 'Scheduler tick failed');
@@ -366,6 +388,7 @@ export class SchedulerService {
   private async executeJob(job: ScheduledJobRecord, manual: boolean): Promise<{ sentParts: number; preview: string }> {
     const normChat = jidToChatId(chatIdToJid(job.chatId));
     let messages: string[] = [];
+    let enqueuedCount = 0;
 
     try {
       if (job.jobKind === 'ai_digest') {
@@ -384,12 +407,13 @@ export class SchedulerService {
 
       for (const msg of messages) {
         await this.queue.enqueue(job.instanceId, 'sendMessage', normChat, { chatId: normChat, message: msg }, msg);
+        enqueuedCount++;
       }
 
       const now = new Date();
       await this.store.updateScheduledJob(job.id, {
         lastRunAt: now.toISOString(),
-        lastStatus: `ok (${messages.length} msg)`,
+        lastStatus: `ok (${enqueuedCount} msg)`,
         ...(manual
           ? {}
           : job.scheduleType === 'once'
@@ -402,14 +426,15 @@ export class SchedulerService {
         instanceId: job.instanceId,
         tag: 'SYS',
         summary: `Scheduler ran "${job.title}" → ${normChat}`,
-        meta: `${messages.length} msg`,
+        meta: `${enqueuedCount} msg`,
       });
-      return { sentParts: messages.length, preview: messages[0].slice(0, 180) };
+      return { sentParts: enqueuedCount, preview: messages[0].slice(0, 180) };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Job failed';
+      const prefix = enqueuedCount > 0 ? `partial (${enqueuedCount}/${messages.length}): ` : 'err: ';
       await this.store.updateScheduledJob(job.id, {
         lastRunAt: new Date().toISOString(),
-        lastStatus: `err: ${msg.slice(0, 80)}`,
+        lastStatus: `${prefix}${msg}`.slice(0, 100),
         ...(manual
           ? {}
           : job.scheduleType === 'once'

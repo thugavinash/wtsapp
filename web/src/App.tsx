@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import {
   CalendarClock,
@@ -16,12 +16,14 @@ import {
 import { api, createEventStreamUrl } from './api';
 import { CommandPalette, type CmdAction } from './components/CommandPalette';
 import type { LiveEvent, OverviewResponse, ViewId } from './types';
-import { ApiDocsView } from './views/ApiDocsView';
-import { AutomationView } from './views/AutomationView';
-import { ChatsView, type ActiveBurstMap } from './views/ChatsView';
+import type { ActiveBurstMap } from './views/ChatsView';
 import { HomeView } from './views/HomeView';
-import { NumbersView } from './views/NumbersView';
-import { SchedulerView } from './views/SchedulerView';
+
+const ApiDocsView = lazy(() => import('./views/ApiDocsView').then((m) => ({ default: m.ApiDocsView })));
+const AutomationView = lazy(() => import('./views/AutomationView').then((m) => ({ default: m.AutomationView })));
+const ChatsView = lazy(() => import('./views/ChatsView').then((m) => ({ default: m.ChatsView })));
+const NumbersView = lazy(() => import('./views/NumbersView').then((m) => ({ default: m.NumbersView })));
+const SchedulerView = lazy(() => import('./views/SchedulerView').then((m) => ({ default: m.SchedulerView })));
 
 const NAV_ITEMS: Array<{ id: ViewId; label: string; short: string; Icon: typeof LayoutGrid }> = [
   { id: 'home', label: 'Home', short: 'Home', Icon: LayoutGrid },
@@ -75,6 +77,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
   const [activeBursts, setActiveBursts] = useState<ActiveBurstMap>({});
+  const burstTimersRef = useRef<Map<string, number>>(new Map());
   const [statusFlash, setStatusFlash] = useState<{ label: string; tag: LiveEvent['tag'] } | null>(null);
   const statusFlashTimer = useRef<number | null>(null);
   const [msgSeq, setMsgSeq] = useState(0);
@@ -151,19 +154,36 @@ export function App() {
         const evt = JSON.parse(ev.data) as LiveEvent;
         if (evt.type === 'burst' && evt.payload && typeof evt.payload.chatId === 'string') {
           const cid = evt.payload.chatId;
+          const burstKey = `${evt.instanceId || 0}::${cid}`;
+          const prevTimer = burstTimersRef.current.get(burstKey);
+          if (prevTimer) {
+            window.clearTimeout(prevTimer);
+            burstTimersRef.current.delete(burstKey);
+          }
+          if (evt.payload.cleared) {
+            setActiveBursts((prev) => {
+              if (!(burstKey in prev)) return prev;
+              const next = { ...prev };
+              delete next[burstKey];
+              return next;
+            });
+            return;
+          }
           const waitMs = Number(evt.payload.waitMs || 4000);
           const expiresAt = Number(evt.payload.expiresAt || Date.now() + waitMs);
           const count = Number(evt.payload.count || 1);
-          setActiveBursts((prev) => ({ ...prev, [cid]: { count, waitMs, expiresAt } }));
-          window.setTimeout(() => {
+          setActiveBursts((prev) => ({ ...prev, [burstKey]: { count, waitMs, expiresAt } }));
+          const tId = window.setTimeout(() => {
+            burstTimersRef.current.delete(burstKey);
             setActiveBursts((prev) => {
-              const cur = prev[cid];
+              const cur = prev[burstKey];
               if (!cur || cur.expiresAt > Date.now() + 50) return prev;
               const next = { ...prev };
-              delete next[cid];
+              delete next[burstKey];
               return next;
             });
           }, waitMs + 250);
+          burstTimersRef.current.set(burstKey, tId);
         }
         setLiveEvents((prev) => [evt, ...prev].slice(0, 40));
         if (evt.id !== 'init' && (evt.type === 'burst' || evt.type === 'webhook' || evt.type === 'queue' || evt.type === 'message')) {
@@ -180,7 +200,15 @@ export function App() {
         // ignore malformed frames
       }
     };
-    return () => es.close();
+    return () => {
+      es.close();
+      if (statusFlashTimer.current) {
+        window.clearTimeout(statusFlashTimer.current);
+        statusFlashTimer.current = null;
+      }
+      for (const t of burstTimersRef.current.values()) window.clearTimeout(t);
+      burstTimersRef.current.clear();
+    };
   }, [authNeeded, Boolean(overview), loadOverview]);
 
   useEffect(() => {
@@ -665,62 +693,66 @@ export function App() {
                 }
               }}
             />
-          ) : view === 'numbers' ? (
-            <NumbersView
-              instances={overview.instances}
-              publicBaseUrl={overview.publicBaseUrl}
-              onRefresh={() => void loadOverview()}
-              onOpenAdd={() => setAddOpen(true)}
-              onOpenApi={(id) => {
-                setSelectedId(id);
-                setView('api');
-              }}
-              onOpenChats={(id) => {
-                setSelectedId(id);
-                setView('chats');
-              }}
-              onNotify={notify}
-            />
-          ) : view === 'automation' ? (
-            <AutomationView
-              instances={overview.instances}
-              activeInstance={activeInstance}
-              publicBaseUrl={overview.publicBaseUrl}
-              onSelectInstance={setSelectedId}
-              onRefresh={() => void loadOverview()}
-              onNotify={notify}
-            />
-          ) : view === 'scheduler' ? (
-            <SchedulerView
-              instances={overview.instances}
-              activeInstance={activeInstance}
-              overview={overview}
-              initialTab={schedulerTab}
-              onTabChange={setSchedulerTab}
-              onSelectInstance={setSelectedId}
-              onRefresh={() => void loadOverview()}
-              onNotify={notify}
-            />
-          ) : view === 'api' ? (
-            <ApiDocsView
-              instances={overview.instances}
-              activeInstance={activeInstance}
-              publicBaseUrl={overview.publicBaseUrl}
-              onSelectInstance={setSelectedId}
-              onNotify={notify}
-            />
           ) : (
-            <ChatsView
-              instances={overview.instances}
-              activeInstance={activeInstance}
-              liveMessageSeq={msgSeq}
-              activeBursts={activeBursts}
-              recentEvents={liveEvents}
-              onSelectInstance={setSelectedId}
-              onOpenAutomation={() => setView('automation')}
-              onRefresh={() => void loadOverview()}
-              onNotify={notify}
-            />
+            <Suspense fallback={<div className={isChats ? 'p-4 sm:p-2' : ''}><DashboardSkeleton /></div>}>
+              {view === 'numbers' ? (
+                <NumbersView
+                  instances={overview.instances}
+                  publicBaseUrl={overview.publicBaseUrl}
+                  onRefresh={() => void loadOverview()}
+                  onOpenAdd={() => setAddOpen(true)}
+                  onOpenApi={(id) => {
+                    setSelectedId(id);
+                    setView('api');
+                  }}
+                  onOpenChats={(id) => {
+                    setSelectedId(id);
+                    setView('chats');
+                  }}
+                  onNotify={notify}
+                />
+              ) : view === 'automation' ? (
+                <AutomationView
+                  instances={overview.instances}
+                  activeInstance={activeInstance}
+                  publicBaseUrl={overview.publicBaseUrl}
+                  onSelectInstance={setSelectedId}
+                  onRefresh={() => void loadOverview()}
+                  onNotify={notify}
+                />
+              ) : view === 'scheduler' ? (
+                <SchedulerView
+                  instances={overview.instances}
+                  activeInstance={activeInstance}
+                  overview={overview}
+                  initialTab={schedulerTab}
+                  onTabChange={setSchedulerTab}
+                  onSelectInstance={setSelectedId}
+                  onRefresh={() => void loadOverview()}
+                  onNotify={notify}
+                />
+              ) : view === 'api' ? (
+                <ApiDocsView
+                  instances={overview.instances}
+                  activeInstance={activeInstance}
+                  publicBaseUrl={overview.publicBaseUrl}
+                  onSelectInstance={setSelectedId}
+                  onNotify={notify}
+                />
+              ) : (
+                <ChatsView
+                  instances={overview.instances}
+                  activeInstance={activeInstance}
+                  liveMessageSeq={msgSeq}
+                  activeBursts={activeBursts}
+                  recentEvents={liveEvents}
+                  onSelectInstance={setSelectedId}
+                  onOpenAutomation={() => setView('automation')}
+                  onRefresh={() => void loadOverview()}
+                  onNotify={notify}
+                />
+              )}
+            </Suspense>
           )}
         </main>
       </div>

@@ -19,7 +19,7 @@ import { MessageBurstDebouncer, type FlushedBurst } from '../services/burstDebou
 import type { WebhookService } from '../services/webhooks.js';
 import type { DataStore } from '../store/types.js';
 import type { InstanceState, OutgoingQueueJob, WaInstanceRecord } from '../types.js';
-import { assertSafeHttpUrlResolved, chatIdToJid, guessMimeType, jidToChatId, mergeSettings, nowSec } from '../utils.js';
+import { assertSafeHttpUrlResolved, chatIdToJid, evaluateAutomationFilter, guessMimeType, jidToChatId, mergeSettings, nowSec } from '../utils.js';
 import { useEncryptedDbAuthState } from './authState.js';
 
 interface ManagedSession {
@@ -233,6 +233,15 @@ export class BaileysManager {
             summary: `Buffering ${evt.count} rapid msg${evt.count > 1 ? 's' : ''}`,
             meta: `${Math.ceil(evt.waitMs / 1000)}s`,
             payload: { chatId: evt.chatId, count: evt.count, waitMs: evt.waitMs, expiresAt: evt.expiresAt },
+          });
+        },
+        onClear: ({ instanceId, chatId }) => {
+          this.webhooks.emitLive({
+            type: 'burst',
+            instanceId,
+            tag: 'SYS',
+            summary: 'Burst cleared',
+            payload: { chatId, cleared: true },
           });
         },
       }
@@ -1206,7 +1215,13 @@ export class BaileysManager {
           (info.typeMessage === 'textMessage' || info.typeMessage === 'extendedTextMessage') &&
           Boolean(info.text.trim());
 
-        if (isIncomingText && !chatId.endsWith('@newsletter') && chatId !== 'status@broadcast') {
+        const burstAllowed =
+          isIncomingText &&
+          !chatId.endsWith('@newsletter') &&
+          chatId !== 'status@broadcast' &&
+          evaluateAutomationFilter(current.settings, chatId, 'incomingMessageReceived').allowed;
+
+        if (burstAllowed) {
           this.burstDebouncer.enqueue(instanceId, {
             idMessage: msgId,
             text: info.text.trim(),

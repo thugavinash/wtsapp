@@ -225,6 +225,7 @@ export function ChatsView({
   const [savingNote, setSavingNote] = useState(false);
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
   const [expandedTrailId, setExpandedTrailId] = useState<string | null>(null);
+  const [quickReplyDismissed, setQuickReplyDismissed] = useState(false);
 
   // Drag-resizable desktop pane widths
   const [listWidth, setListWidth] = useState(() => readStoredWidth('pb_chat_list_w', 308));
@@ -272,7 +273,7 @@ export function ChatsView({
       api.listChats(activeInstance.id).catch(() => []),
       api.listQueue(activeInstance.id).catch(() => []),
       currentChat ? api.listChatMessages(activeInstance.id, currentChat).catch(() => null) : Promise.resolve(null),
-      api.listDeliveries(activeInstance.id).catch(() => null),
+      api.listDeliveries(activeInstance.id, 25).catch(() => null),
     ]);
     setChats(c);
     setQueueJobs(q);
@@ -370,10 +371,10 @@ export function ChatsView({
   }, [chats, search, chatFilter, pinnedSet]);
 
   const matchingQuickReplies = useMemo(() => {
-    if (!draftMsg.startsWith('/')) return [];
-    const q = draftMsg.trim().toLowerCase();
+    if (quickReplyDismissed || !/^\/[a-z0-9_-]*$/i.test(draftMsg)) return [];
+    const q = draftMsg.toLowerCase();
     return quickReplies.filter((r) => r.shortcut.startsWith(q) || q === '/');
-  }, [draftMsg, quickReplies]);
+  }, [draftMsg, quickReplies, quickReplyDismissed]);
 
   const activeChatSummary = useMemo(
     () => chats.find((c) => c.chatId === activeChatId) || null,
@@ -835,7 +836,7 @@ export function ChatsView({
                     const isChan = isChannelId(c.chatId);
                     const selected = c.chatId === activeChatId;
                     const pinned = pinnedSet.has(c.chatId);
-                    const burst = activeBursts[c.chatId];
+                    const burst = activeBursts[`${activeInstance.id}::${c.chatId}`];
                     const displayName =
                       c.name.startsWith('+') && c.chatId.endsWith('@c.us')
                         ? formatCleanPhone(c.chatId)
@@ -1167,24 +1168,27 @@ export function ChatsView({
               )}
 
               {/* Live Active Burst or Recent Skipped AI Pill */}
-              {activeChatId && activeBursts[activeChatId] && (
-                <motion.div
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  className="flex justify-start pt-1"
-                >
-                  <div className="inline-flex items-center gap-2 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 font-mono text-[10px] text-[var(--accent-text)]">
-                    <BurstRing
-                      expiresAt={activeBursts[activeChatId].expiresAt}
-                      durationMs={activeBursts[activeChatId].waitMs}
-                      count={activeBursts[activeChatId].count}
-                    />
-                    <span>
-                      Batching {activeBursts[activeChatId].count} rapid msg{activeBursts[activeChatId].count > 1 ? 's' : ''} before n8n...
-                    </span>
-                  </div>
-                </motion.div>
-              )}
+              {activeChatId && activeBursts[`${activeInstance.id}::${activeChatId}`] && (() => {
+                const ab = activeBursts[`${activeInstance.id}::${activeChatId}`];
+                return (
+                  <motion.div
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    className="flex justify-start pt-1"
+                  >
+                    <div className="inline-flex items-center gap-2 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 font-mono text-[10px] text-[var(--accent-text)]">
+                      <BurstRing
+                        expiresAt={ab.expiresAt}
+                        durationMs={ab.waitMs}
+                        count={ab.count}
+                      />
+                      <span>
+                        Batching {ab.count} rapid msg{ab.count > 1 ? 's' : ''} before n8n...
+                      </span>
+                    </div>
+                  </motion.div>
+                );
+              })()}
               {skippedForActive.map((evt) => (
                 <div key={evt.id} className="flex justify-center pt-1">
                   <span className="rounded-full border border-[var(--border-strong)] bg-black/45 px-2.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
@@ -1232,7 +1236,16 @@ export function ChatsView({
                 >
                   <input
                     value={draftMsg}
-                    onChange={(e) => setDraftMsg(e.target.value)}
+                    onChange={(e) => {
+                      setDraftMsg(e.target.value);
+                      if (quickReplyDismissed && e.target.value === '/') setQuickReplyDismissed(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && matchingQuickReplies.length > 0) {
+                        e.preventDefault();
+                        setQuickReplyDismissed(true);
+                      }
+                    }}
                     placeholder={
                       !activeChatId
                         ? 'Select a chat first...'

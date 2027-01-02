@@ -1286,10 +1286,7 @@ export class SupabaseStore implements DataStore {
   async getStats() {
     const sevenDaysAgo = new Date(Date.now() - 6 * 86_400_000);
     sevenDaysAgo.setUTCHours(0, 0, 0, 0);
-    const startOfToday = new Date();
-    startOfToday.setUTCHours(0, 0, 0, 0);
     const sevenDaysAgoSec = Math.floor(sevenDaysAgo.getTime() / 1000);
-    const startOfTodaySec = Math.floor(startOfToday.getTime() / 1000);
 
     const [activeInsts, { data: msgs }, { data: whs }, { count: pendingCount }, { count: totalMsgs }, { count: totalContacts }, { count: totalNotes }, { count: totalWhs }] =
       await Promise.all([
@@ -1298,6 +1295,7 @@ export class SupabaseStore implements DataStore {
           .from('wa_messages')
           .select('instance_id, direction, timestamp_sec')
           .gte('timestamp_sec', sevenDaysAgoSec)
+          .order('timestamp_sec', { ascending: false })
           .limit(5000),
         this.client
           .from('wa_webhook_deliveries')
@@ -1315,14 +1313,16 @@ export class SupabaseStore implements DataStore {
         this.client.from('wa_webhook_deliveries').select('id', { count: 'exact', head: true }),
       ]);
 
+    const istOffsetMs = (5 * 60 + 30) * 60_000;
+    const toIstDateKey = (ms: number) => new Date(ms + istOffsetMs).toISOString().slice(0, 10);
+    const todayIstKey = toIstDateKey(Date.now());
     const activeIds = new Set(activeInsts.map((i) => i.id));
     const days: Array<{ day: string; key: string; out: number; inc: number }> = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
+      const shifted = new Date(Date.now() + istOffsetMs - i * 86_400_000);
       days.push({
-        day: d.toLocaleDateString('en-US', { weekday: 'short' }),
-        key: d.toISOString().slice(0, 10),
+        day: shifted.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' }),
+        key: shifted.toISOString().slice(0, 10),
         out: 0,
         inc: 0,
       });
@@ -1334,16 +1334,16 @@ export class SupabaseStore implements DataStore {
     for (const m of msgs || []) {
       if (!activeIds.has(Number(m.instance_id))) continue;
       const tsSec = Number(m.timestamp_sec || 0);
-      const dObj = new Date(tsSec * 1000);
+      const tsMs = tsSec * 1000;
+      const istDate = new Date(tsMs + istOffsetMs);
       if (m.direction === 'incoming') {
-        const istHour = (dObj.getUTCHours() + 5 + Math.floor((dObj.getUTCMinutes() + 30) / 60)) % 24;
-        hourlyHeatmap[istHour]++;
+        hourlyHeatmap[istDate.getUTCHours()]++;
       }
-      if (tsSec >= startOfTodaySec) {
+      const dayKey = toIstDateKey(tsMs);
+      if (dayKey === todayIstKey) {
         if (m.direction === 'outgoing') outToday++;
         else incToday++;
       }
-      const dayKey = dObj.toISOString().slice(0, 10);
       const b = dayMap.get(dayKey);
       if (b) {
         if (m.direction === 'outgoing') b.out++;

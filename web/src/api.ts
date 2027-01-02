@@ -142,8 +142,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ olderThanDays }),
     }),
-  listDeliveries: (instanceId?: number) =>
-    req<WebhookDelivery[]>(`/api/webhooks/deliveries${instanceId ? `?instanceId=${instanceId}` : ''}`),
+  listDeliveries: (instanceId?: number, limit?: number) => {
+    const qs = new URLSearchParams();
+    if (instanceId) qs.set('instanceId', String(instanceId));
+    if (limit) qs.set('limit', String(limit));
+    const q = qs.toString();
+    return req<WebhookDelivery[]>(`/api/webhooks/deliveries${q ? `?${q}` : ''}`);
+  },
   retryDelivery: (id: number) =>
     req<{ ok: boolean; statusCode: number | null; latencyMs: number }>(`/api/webhooks/deliveries/${id}/retry`, {
       method: 'POST',

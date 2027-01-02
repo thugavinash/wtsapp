@@ -199,6 +199,7 @@ export class LocalStore implements DataStore {
     found.deleted = true;
     found.state = 'notAuthorized';
     found.updatedAt = new Date().toISOString();
+    this.db.scheduledJobs = (this.db.scheduledJobs || []).filter((j) => j.instanceId !== id);
     await this.clearAuthKeys(id);
     this.scheduleSave();
     return true;
